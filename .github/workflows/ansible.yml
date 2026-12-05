@@ -49,19 +49,17 @@ jobs:
         with:
           ssh-private-key: ${{ secrets.EC2_SSH_KEY }}
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
         with:
-          python-version: "3.12"
+          version: "0.13.9"
 
       - name: Install dependencies in virtual environment
         run: |
-          which python
-          python -m venv venv
+          uv venv venv --python 3.12
           source venv/bin/activate
           which python
-          pip install --upgrade pip
-          pip install ansible boto3 botocore
+          uv pip install ansible boto3 botocore
           ansible-galaxy collection install community.docker community.aws --upgrade
 
       - name: Configure AWS credentials

@@ -192,8 +192,13 @@ jobs:
           printf '%s\n' "$EC2_SSH_KEY" > "$SSH_KEY_PATH"
           printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > "$SSH_KNOWN_HOSTS_PATH"
           ssh-keygen -F "$HOST_IP" -f "$SSH_KNOWN_HOSTS_PATH" >/dev/null
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.9"
       - name: Install Ansible Core
-        run: python3 -m pip install ansible-core==2.21.3
+        run: |
+          uv tool install ansible-core==2.21.3
+          uv tool dir --bin >> "$GITHUB_PATH"
       - name: Deploy OpenVPN with Ansible
         env:
           ANSIBLE_HOST_KEY_CHECKING: "True"
