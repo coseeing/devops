@@ -187,8 +187,14 @@ jobs:
       - uses: webfactory/ssh-agent@v0.9.1
         with:
           ssh-private-key: ${{ secrets.EC2_SSH_KEY }}
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.9"
       - name: Install Ansible
-        run: pip install ansible boto3 botocore && ansible-galaxy collection install community.docker community.aws
+        run: |
+          uv tool install ansible --with-executables-from ansible-core --with boto3 --with botocore
+          uv tool dir --bin >> "$GITHUB_PATH"
+          "$(uv tool dir --bin)/ansible-galaxy" collection install community.docker community.aws
       - name: Deploy with Ansible
         env:
           HOST_IP: ${{ steps.prepare.outputs.host_ip }}
