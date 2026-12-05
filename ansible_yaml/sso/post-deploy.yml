@@ -90,7 +90,7 @@
 - name: Check Kratos readiness
   ansible.builtin.command:
     argv: [docker, run, --rm, --network, "{{ sso_network }}", "{{ sso_curl_image }}",
-           --fail, --silent, --show-error, "http://sso-kratos{{ project_postfix }}:4433/health/ready"]
+           --fail, --silent, --show-error, "http://sso-kratos{{ sso_suffix }}:4433/health/ready"]
   register: sso_kratos_ready
   until: sso_kratos_ready.rc == 0
   retries: 24
@@ -101,7 +101,7 @@
   ansible.builtin.command:
     argv: [docker, run, --rm, --network, "{{ sso_network }}", "{{ sso_curl_image }}",
            --fail, --silent, --show-error,
-           "http://sso-hydra{{ project_postfix }}:4444/.well-known/openid-configuration"]
+           "http://sso-hydra{{ sso_suffix }}:4444/.well-known/openid-configuration"]
   register: sso_hydra_discovery
   until: sso_hydra_discovery.rc == 0
   retries: 24

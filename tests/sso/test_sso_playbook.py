@@ -44,20 +44,30 @@ def render_template(source: str, **context: object) -> str:
     environment = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True)
     environment.filters["to_json"] = json.dumps
     environment.filters["sso_secret_values"] = sso_secret_values
+    environment.filters["bool"] = bool
     return environment.from_string(source).render(**context)
 
 
-def render_compose(secret_data: dict[str, str] | None = None) -> str:
+def play_var(name: str, **context: object) -> str:
+    return render_template(load_play()["vars"][name], **context)
+
+
+def render_compose(secret_data: dict[str, str] | None = None, postfix: str = "-dev",
+                   live: bool = True) -> str:
     task = named_task("Write SSO Compose file")
+    suffix = play_var("sso_suffix", project_postfix=postfix)
     return render_template(
         task["copy"]["content"],
         ecr_location="622913514517.dkr.ecr.ap-northeast-1.amazonaws.com",
         deploy_tag="dev",
         deploy_domain="sso.dev.coseeing.org",
-        project_postfix="-dev",
+        project_postfix=postfix,
+        sso_suffix=suffix,
+        sso_compose_project=play_var("sso_compose_project", sso_suffix=suffix),
+        sso_traefik_live=live,
         image_name="622913514517.dkr.ecr.ap-northeast-1.amazonaws.com/sso-center:dev",
         secret_data=secret_data or BASE_SECRET,
-        traefik_router_prefix="sso-service-dev--",
+        traefik_router_prefix=play_var("traefik_router_prefix", sso_suffix=suffix),
         traefik_labels_list=["traefik.http.routers.center.rule=test"],
         traefik_labels_hydra=["traefik.http.routers.hydra.rule=test"],
         traefik_labels_kratos=["traefik.http.routers.kratos.rule=test"],
@@ -113,7 +123,7 @@ def test_env_template_omits_missing_old_secrets() -> None:
         content,
         deploy_domain="sso.dev.coseeing.org",
         deploy_tag="dev",
-        project_postfix="-dev",
+        sso_suffix="-dev",
         secret_data=base_secret,
     )
     assert "_OLD" not in without_old
@@ -126,7 +136,7 @@ def test_env_template_omits_missing_old_secrets() -> None:
         content,
         deploy_domain="sso.dev.coseeing.org",
         deploy_tag="dev",
-        project_postfix="-dev",
+        sso_suffix="-dev",
         secret_data={
             **base_secret,
             "HYDRA_SYSTEM_SECRET_OLD": "old-hydra",
@@ -279,3 +289,69 @@ def test_domain_json_and_ansible_workflow_register_sso() -> None:
     triggers = workflow.get("on", workflow.get(True))
     options = triggers["workflow_dispatch"]["inputs"]["deploy_type"]["options"]
     assert "sso" in options
+
+
+def test_prod_names_never_collide_with_the_old_sso_stack() -> None:
+    # The old stack on the same host uses project/network `sso`, service DNS
+    # names like `hydra-admin`, routers `*--sso` and directory /data/sso.
+    assert play_var("sso_suffix", project_postfix="") == "-prod"
+    assert play_var("docker_compose_dir", sso_suffix="-prod") == "/data/sso-prod"
+    assert play_var("traefik_router_prefix", sso_suffix="-prod") == "sso-service-prod--"
+    rendered = render_compose(postfix="")
+    compose = yaml.safe_load(rendered)
+    assert compose["name"] == "sso-prod"
+    assert set(compose["networks"]) == {"sso-prod", "entry"}
+    assert compose["networks"]["sso-prod"]["name"] == "sso-prod"
+    for name, service in compose["services"].items():
+        assert service["container_name"].endswith("-prod"), name
+        assert "ports" not in service
+        assert set(service["networks"]) <= {"sso-prod", "entry"}
+        for label in service["labels"] if "labels" in service else []:
+            assert "--sso." not in label  # old router/service naming
+    center = compose["services"]["center"]["environment"]
+    assert center["HYDRA_ADMIN_URL"] == "http://sso-hydra-admin-prod:4445"
+    assert "//sso-hydra-admin:" not in rendered and "//sso-kratos:" not in rendered
+
+
+def test_dark_deploy_disables_every_public_router() -> None:
+    services = yaml.safe_load(render_compose(postfix="", live=False))["services"]
+    for service in services.values():
+        assert service.get("labels", ["traefik.enable=false"]) == ["traefik.enable=false"]
+    live = yaml.safe_load(render_compose(postfix="", live=True))["services"]
+    public = {n for n, s in live.items() if "traefik.enable=true" in s.get("labels", [])}
+    assert public == {"hydra", "kratos", "kratos-schemas", "oathkeeper", "center"}
+
+
+def other_routers(lines: list[str], domain: str, project: str) -> list[str]:
+    import re
+
+    task = named_task("Find other stacks that already route this SSO host")
+    expression = task["ansible.builtin.set_fact"]["sso_other_routers"]
+    environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    environment.filters["from_json"] = json.loads
+    environment.filters["regex_escape"] = re.escape
+    environment.tests["search"] = lambda value, pattern: re.search(pattern, value) is not None
+    rendered = environment.from_string(
+        expression.replace("| list }}", "| list | tojson }}")).render(
+        sso_docker_ps={"stdout_lines": lines}, deploy_domain=domain,
+        sso_compose_project=project)
+    return json.loads(rendered)
+
+
+def ps_line(name: str, project: str, rule: str) -> str:
+    labels = f"com.docker.compose.project={project},traefik.http.routers.x.rule={rule}"
+    return json.dumps({"Names": name, "Labels": labels})
+
+
+def test_other_stacks_routing_the_same_host_are_detected() -> None:
+    lines = [
+        ps_line("sso-center-1", "sso", "Host(`sso.coseeing.org`) && PathPrefix(`/center`)"),
+        ps_line("sso-center-prod", "sso-prod", "Host(`sso.coseeing.org`) && PathPrefix(`/center`)"),
+        ps_line("sso-center-dev", "sso-dev", "Host(`sso.dev.coseeing.org`) && PathPrefix(`/center`)"),
+        ps_line("web", "coseeing-web", "Host(`coseeing.org`)"),
+        json.dumps({"Names": "plain", "Labels": ""}),
+    ]
+    assert other_routers(lines, "sso.coseeing.org", "sso-prod") == ["sso-center-1"]
+    assert other_routers(lines, "sso.dev.coseeing.org", "sso-dev") == []
+    # Once the old stack is stopped it is no longer listed by `docker ps`.
+    assert other_routers(lines[1:], "sso.coseeing.org", "sso-prod") == []

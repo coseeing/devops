@@ -2,7 +2,7 @@
 
 這是 SSO 線上部署（dev、prod）唯一的 SOP，取代原本 devops 的 `docs/sso-deployment-sop.md` 與 SSO repo 的 `docs/sso-deploy-prerequisites-sop.md`。本機開發仍以 `coseeing/SSO` 的 README 為準。
 
-本 SOP 適用於 `coseeing/SSO` 的 Kratos、Hydra、Kratos schemas、Oathkeeper 與 center，部署目標固定為 AWS 帳號 `622913514517`、Region `ap-northeast-1`。prod 使用 `sso.coseeing.org` 與 `/data/sso`；dev 使用 `sso.dev.coseeing.org` 與 `/data/sso-dev`。兩套環境可在 `coseeing-stack-v2` 的同一台主機並存。
+本 SOP 適用於 `coseeing/SSO` 的 Kratos、Hydra、Kratos schemas、Oathkeeper 與 center，部署目標固定為 AWS 帳號 `622913514517`、Region `ap-northeast-1`。prod 使用 `sso.coseeing.org` 與 `/data/sso-prod`；dev 使用 `sso.dev.coseeing.org` 與 `/data/sso-dev`。兩套環境與舊的 SSO stack 都在 `coseeing-stack-v2` 這同一台主機上（目前唯一執行中的 EC2：`coseeing-instance`，`i-02a1656d9b919d1d1`），所以新 stack 的每個名稱都帶 `-prod`／`-dev`，不與舊 stack 共用（A.5）。
 
 部署分成兩段：SSO repo 的 `upload-to-ecr` workflow 建置五個映像檔，devops repo 的 `Run Ansible` workflow（`deploy_type=sso`）再把指定環境更新到主機。映像檔推上 ECR 之後的設定（Secrets Manager、產生 secret、RDS database 與帳號、Hydra admin client、健康檢查）都由同一個 playbook 處理，而且每一步都是「沒有才建立」，重跑不會重新產生或覆蓋任何既有值。
 
@@ -16,10 +16,10 @@
 | 2 | 給 devops GitHub role 加 IAM 權限（A.2） | 一次 | IAM 變更需由帳號管理者審核 |
 | 3 | Google OAuth client、Gmail app password，填進 `dev/sso`／`prod/sso`（A.3） | 每個環境一次 | 只能在 Google 主控台取得 |
 | 4 | prod：從舊 prod 主機複製三個 Hydra/Kratos 加密 secret 到 `prod/sso`（D.1） | 切換一次 | 必須是舊站實際用的值，否則搬過來的資料解不開 |
-| 5 | DNS／Cloudflare（A.5） | 每個環境一次 | 在 Cloudflare 操作 |
-| 6 | prod：mysqldump 舊資料並匯入 RDS（D.4） | 切換一次 | 由負責人親自操作；playbook 在此暫停 |
+| 5 | dev 的 DNS 記錄（A.5） | 一次 | 在 Cloudflare 操作；prod 的 `sso.coseeing.org` 已指向同一台主機，不需更動 |
+| 6 | prod：停止舊 stack、mysqldump 舊資料並匯入 RDS（D.4） | 切換一次 | 由負責人親自操作；playbook 在此暫停 |
 | 7 | dev：從 prod 匯入 a11yvillage client（C.5） | 一次 | 跨環境複製 client，Hydra 也不會回傳 client secret |
-| 8 | 驗證清單（E）與 DNS 切換（D.7） | 每次上線 | 需要人登入、收信、2FA 與判斷 |
+| 8 | 驗證清單（E） | 每次上線 | 需要人登入、收信、2FA 與判斷 |
 
 整體順序：
 
@@ -54,7 +54,9 @@ SSO workflow 的 OIDC role 需要這五個 repository 的 push 權限。承載 S
 
 尾端六個 `?` 對應 Secrets Manager 自動附加的 suffix，不可省略。CreateSecret 若要限制在這兩個名稱，可用 `secretsmanager:Name` condition。
 
-主機本身（`coseeing-stack-v2`）以 `aws ecr get-login-password` 登入 ECR（`common/post-common.yml`），EC2 instance role 需要五個 repository 的 `ecr:BatchGetImage`、`ecr:GetDownloadUrlForLayer` 與 `ecr:GetAuthorizationToken`，不應有 push 權限。
+主機本身以 `aws ecr get-login-password` 登入 ECR（`common/post-common.yml`）。已唯讀確認（2026-12-05）：instance profile `coseeing-stack-v2-EC2InstanceProfile-…` 的 role `coseeing-ec2-common` 掛有客戶管理的 `AmazonElasticContainerRegistryPrivateAccess`，內容是 `ecr:GetAuthorizationToken` 等（resource `*`）加上對本帳號所有 repository 的 `ecr:*`，所以 pull 已涵蓋，不需新增權限。
+
+後續強化（不阻擋部署）：這個 role 權限過寬。ECR policy 同時允許 push 與 repository 管理（`ecr:*`、`ecr:PutImage`），另外還掛了 `AmazonRDSFullAccess`、`AmazonS3FullAccess`、`AmazonVPCFullAccess`、`SecretsManagerReadWrite`、`AmazonAthenaFullAccess`。SSO 只需要五個 repository 的 pull（`ecr:BatchGetImage`、`ecr:GetDownloadUrlForLayer`、`ecr:GetAuthorizationToken`）；Secrets Manager 與 RDS 管理帳號都由 GitHub runner 讀取，主機不需要。收斂前先確認同主機上其他服務的實際需求。
 
 網路：`coseeing-stack-v2` 的 security group 必須能連到 RDS `coseeing-main`（`coseeing-main.c36wy6akucw9.ap-northeast-1.rds.amazonaws.com:3306`）；不要把 RDS 3306 開放給公網。主機需能從 Docker Hub 拉 `curlimages/curl:8.7.1`（health check 與 Hydra admin API 呼叫用）。
 
@@ -74,17 +76,23 @@ playbook 會自動建立 `dev/sso`、`prod/sso`（Plaintext JSON），並補上�
 | `HYDRA_SYSTEM_SECRET_OLD`、`KRATOS_COOKIE_SECRET_OLD`、`KRATOS_CIPHER_SECRET_OLD` | 輪換時自動 | 舊值清單（JSON array，或單一字串），見 F 節 |
 | `SSO_ROTATION_IDS` | 輪換時自動 | 已套用的 rotation id，防止重複輪換 |
 
-Secret 值只能進 Secrets Manager。不要貼到 GitHub variables、workflow inputs、Actions log、issue、PR 或本 repository。主機上的 `/data/sso{,-dev}/.env` 由 playbook 以 mode `0600` 寫入，所有碰到 secret 值的 Ansible task 都用 `no_log`。
+Secret 值只能進 Secrets Manager。不要貼到 GitHub variables、workflow inputs、Actions log、issue、PR 或本 repository。主機上的 `/data/sso-prod/.env`、`/data/sso-dev/.env` 由 playbook 以 mode `0600` 寫入，所有碰到 secret 值的 Ansible task 都用 `no_log`。
 
 Google 登入（Kratos OIDC）：
 
-- callback 為 `https://<domain>/kratos/self-service/methods/oidc/callback/google`。在 Google Cloud Console 的 OAuth client 加上 dev 的 `https://sso.dev.coseeing.org/kratos/self-service/methods/oidc/callback/google`；prod 的 URI 舊環境已在用，保留。
-- 舊 `.env` 提交過真的 Google OAuth client secret。新環境可另建 OAuth client，或在既有 client 新增 secret；**不要直接「重設」既有 client secret**，那會讓舊環境的 Google 登入立刻失效（見 I 節）。
-- OAuth consent screen 若在 testing 狀態，測試帳號要加進 test users。
+新環境沿用**既有**的 Google OAuth client，只為它新增第二個 client secret（負責人決定，不另建 client）：
+
+1. Google Cloud Console → **APIs & Services** → **Credentials** → **OAuth 2.0 Client IDs** → 開啟目前 SSO 使用的 client。
+2. **Authorized redirect URIs** 加上 dev 的 `https://sso.dev.coseeing.org/kratos/self-service/methods/oidc/callback/google`。prod 的 `https://sso.coseeing.org/kratos/self-service/methods/oidc/callback/google` 舊環境已在用，保留不動。儲存。
+3. 在 **Client secrets** 按 **Add secret**（一個 client 最多兩個 secret）。新 secret 只會完整顯示一次，直接複製。
+4. 在 Secrets Manager 的 `prod/sso` 與 `dev/sso` 都填入：`KRATOS_GOOGLE_CLIENT_ID` 為這個 client 的 ID（與舊環境相同），`KRATOS_GOOGLE_CLIENT_SECRET` 為步驟 3 的新 secret。
+5. OAuth consent screen 若在 testing 狀態，測試帳號要加進 test users。
+
+**警告：舊 prod 下線前，絕對不要「重設」或刪除舊的 client secret。** 舊環境仍用它登入 Google，重設或刪除會讓舊環境的 Google 登入立刻失效。舊 prod 下線（D.8 確認期結束、不再需要回退）後，才在同一頁刪除舊 secret；它曾提交在 SSO repo 的 `.env`，必須刪除。
 
 寄信（Kratos courier，Gmail SMTP）：
 
-- compose 組成 `smtp://${KRATOS_GMAIL_ADDRESS}:${KRATOS_GMAIL_APP_PASSWORD}@smtp.gmail.com:587/?starttls=true`，寄件人名稱 `SSO`。只有 `sso-kratos{,-dev}` 帶 `--watch-courier`，信只寄一次。
+- compose 組成 `smtp://${KRATOS_GMAIL_ADDRESS}:${KRATOS_GMAIL_APP_PASSWORD}@smtp.gmail.com:587/?starttls=true`，寄件人名稱 `SSO`。只有 `sso-kratos-prod`／`sso-kratos-dev` 帶 `--watch-courier`，信只寄一次。
 - Gmail 帳號要開兩步驟驗證才能建立 app password。每個環境建立自己的一組（同帳號可有多組，新增不影響舊環境）；舊 `.env` 裡外洩的那組等舊環境下線、SSO#18 合併後再撤銷。
 - app password 是 16 個英文字母，不需 URL encode；改用其他 SMTP 帳密時，含 `@`、`:`、`/` 的值要先 URL encode。
 - 新環境沒有 `mailslurper`，驗證信、復原信都會真的寄出。
@@ -114,11 +122,22 @@ devops repository 的 GitHub Environment `a11y-village-production` 另需既有�
 
 ### 5. 確認 Traefik、DNS 與 Cloudflare
 
-- 主機必須已存在 `/data/entry/entry/traefik.yml` 與 Docker network `entry`。SSO playbook 會在任何安裝或寫檔前檢查 Traefik；不存在會停止。`sso`／`sso-dev` certresolver 若不存在，playbook 會自動加進 `traefik.yml` 並重啟 Traefik。
+- 主機必須已存在 `/data/entry/entry/traefik.yml` 與 Docker network `entry`。SSO playbook 會在任何安裝或寫檔前檢查 Traefik；不存在會停止。certresolver：prod 使用舊 stack 已在用的 `sso--sso`（同一份 ACME 儲存，切換後第一個請求就有現成的 `sso.coseeing.org` 憑證）；dev 使用 `sso-dev`。resolver 不存在時 playbook 會加進 `traefik.yml` 並重啟 Traefik。resolver 只是 Traefik 靜態設定裡的憑證儲存，不是路由，共用它不會讓兩個 stack 同時回應。
 - 建立 `sso.dev.coseeing.org` 的 DNS 記錄並指向 `coseeing-stack-v2` EC2。
-- prod 切換前先準備 `sso.coseeing.org` 記錄，但不要提早改掉目前 origin。
+- `sso.coseeing.org` 已指向這台主機，prod 切換不需要改 DNS 或 Cloudflare origin。
 - 若 Cloudflare proxy 影響首次 TLS-ALPN 憑證簽發，依 H 節暫時切成 DNS only，簽發完成後再恢復 proxy。
-- 舊 prod 若與新 prod 在**同一台**主機：兩者都用 Docker network `sso` 與 Host `sso.coseeing.org`，DNS 名稱與 Traefik router 會互相衝突。切換步驟假設舊站在另一台主機；若不是，先停用舊站再部署 prod（見 I 節）。dev（`sso-dev`）沒有這個問題。
+- **舊 prod 與新 prod 在同一台主機**（已確認：只有一台執行中的 EC2）。兩者共用 Traefik 與 `entry` network，其餘名稱都分開：
+
+  | 項目 | 舊 SSO stack（SSO repo 的 compose） | 新 prod | 新 dev |
+  | --- | --- | --- | --- |
+  | Compose project／目錄 | `sso`（例如 `/data/sso`） | `sso-prod`、`/data/sso-prod` | `sso-dev`、`/data/sso-dev` |
+  | 內部 Docker network | `sso` | `sso-prod` | `sso-dev` |
+  | Container | 未指定 `container_name`（`sso-<服務>-1`） | `sso-<服務>-prod` | `sso-<服務>-dev` |
+  | Traefik router／service／middleware | `hydra-public--sso`、`center--sso`、`strip-kratos-public-prefix`… | `sso-service-prod--<名稱>` | `sso-service-dev--<名稱>` |
+  | 主機 port | `mailslurper` 的 11025、14436、14437 | 無 | 無 |
+  | Host rule | `sso.coseeing.org` | `sso.coseeing.org` | `sso.dev.coseeing.org` |
+
+  唯一重疊的是 Host rule，因此 playbook 每次部署前會用 `docker ps` 找出「其他 compose project 中、label 含 ``Host(`<domain>`)`` 且正在執行」的 container。只要找到，新 stack 的所有 container 都以 `traefik.enable=false` 部署（不對外回應，內部 health check 照常），並在 log 列出那些 container；舊 stack 停止後重跑 `Run Ansible` 才會掛上 router。任何時刻只有一個 stack 回應 `sso.coseeing.org`。
 
 ## B. 日常部署
 
@@ -129,7 +148,7 @@ devops repository 的 GitHub Environment `a11y-village-production` 另需既有�
 3. 確認五個預期的 `<repository>:<target_env>` 已成功 push。
 4. 到 `coseeing/devops` → **Actions** → **Run Ansible** → **Run workflow**。
 5. `deploy_type` 選 `sso`，`deploy_site` 必須與 `target_env` 相同，`stack_name` 通常填 `coseeing-stack-v2`。`sso_rotate` 保持 `none`。
-6. workflow 完成後檢查對應目錄：prod 為 `/data/sso`、dev 為 `/data/sso-dev`。
+6. workflow 完成後檢查對應目錄：prod 為 `/data/sso-prod`、dev 為 `/data/sso-dev`。
 
 每次執行依序做下列事，任何一步已完成就跳過：
 
@@ -142,15 +161,16 @@ devops repository 的 GitHub Environment `a11y-village-production` 另需既有�
 | Database／帳號 | 建立 `hydra{,_dev}`、`kratos{,_dev}`（utf8mb4／utf8mb4_0900_ai_ci）與 `sso_{hydra,kratos}_{prod,dev}@'%'`，各自只有自己 database 的 `ALL` | `mysql_db state=present` 只建不改；帳號已存在就完全不碰（`update_password: on_create`） |
 | prod 暫停點 | prod 的 `hydra`／`kratos` 若沒有任何 table 就停止 | 匯入 dump 後自然通過 |
 | 完整性檢查 | 所有必要 key 都在才繼續；列出缺少的 key 名稱 | 唯讀 |
+| 是否對外 | 有其他執行中的 stack 也路由同一個 Host 時，新 stack 不掛 Traefik router（A.5） | 每次依當下狀態決定 |
 | 部署 | 寫 `.env`／compose、拉映像、`docker compose up`（含兩個 migrate container） | 與先前相同 |
 | Hydra admin client | `sso-admin`（`client_credentials`、scope `sso.admin`、audience `https://sso.coseeing.org/admin`）不存在才建立 | 先 GET；404 才 POST，已存在就不動 |
 | 健康檢查 | 在環境自己的 Docker network 內檢查 Hydra admin ready、Kratos ready、Hydra discovery 的 issuer 是 `https://<domain>` | 唯讀；DNS 生效前也能跑 |
 
 如果 MySQL 帳號已存在、但 secret 裡沒有對應 DSN，playbook 不會產生新密碼（帳號密碼未知），會停下並要求人工填入該 DSN。
 
-prod 的內部 network 為 `sso`，container 為 `sso-hydra`、`sso-hydra-admin`、`sso-kratos`、`sso-kratos-admin`、`sso-kratos-schemas`、`sso-oathkeeper`、`sso-center`；dev 為 `sso-dev` 與加上 `-dev` 的同名 container。兩套環境不得互連。
+prod 的內部 network 為 `sso-prod`，container 為 `sso-hydra-prod`、`sso-hydra-admin-prod`、`sso-kratos-prod`、`sso-kratos-admin-prod`、`sso-kratos-schemas-prod`、`sso-oathkeeper-prod`、`sso-center-prod`；dev 為 `sso-dev` 與加上 `-dev` 的同名 container。兩套環境與舊 stack 都不得互連。
 
-Hydra 與 Kratos 的 public、admin API 分開跑：`sso-hydra`／`sso-kratos` 只提供 public API 並接 `entry`；`sso-hydra-admin`／`sso-kratos-admin` 只提供 admin API，只接 `sso{,-dev}`。外部要用 admin API 只能經 `sso-oathkeeper`：`https://<domain>/hydra/admin/...`、`https://<domain>/kratos/admin/...`，需要帶 `sso.admin` scope、audience 為 `https://sso.coseeing.org/admin` 的 Hydra access token。這個 token 用 `sso-admin` client（client ID `sso-admin`，secret 為該環境的 `SSO_ADMIN_CLIENT_SECRET`）以 client_credentials 取得（`-u sso-admin` 會互動詢問 secret，不要把 secret 寫在命令列）：
+Hydra 與 Kratos 的 public、admin API 分開跑：`sso-hydra-*`／`sso-kratos-*` 只提供 public API 並接 `entry`；`sso-hydra-admin-*`／`sso-kratos-admin-*` 只提供 admin API，只接 `sso-prod`／`sso-dev`。外部要用 admin API 只能經 `sso-oathkeeper-*`：`https://<domain>/hydra/admin/...`、`https://<domain>/kratos/admin/...`，需要帶 `sso.admin` scope、audience 為 `https://sso.coseeing.org/admin` 的 Hydra access token。這個 token 用 `sso-admin` client（client ID `sso-admin`，secret 為該環境的 `SSO_ADMIN_CLIENT_SECRET`）以 client_credentials 取得（`-u sso-admin` 會互動詢問 secret，不要把 secret 寫在命令列）：
 
 ```bash
 curl -u sso-admin \
@@ -167,13 +187,13 @@ prod 與 dev 的 token 不能互用：Oathkeeper 只信任該環境自己的 iss
 2. 依 B 節先跑 `upload-to-ecr`：`target_env=dev`、`build_target=all`。
 3. 跑 `Run Ansible`：`deploy_type=sso`、`deploy_site=dev`。第一次執行會建立 `dev/sso`、產生所有 secret、建立 `hydra_dev`／`kratos_dev` 與兩個帳號，然後因為缺 Google/Gmail 四個 key 停下（訊息列出 key 名稱）。
 4. 在 Secrets Manager 的 `dev/sso` 補上那四個 key，重跑 `Run Ansible`。這次會部署，migrate containers 建立空 schema，並建立 `sso-admin` client。
-5. a11yvillage client 仍需人工從 prod 匯出、匯入 dev。在主機上 clone 一份 SSO repo（只為了使用 `scripts/`），輸出 JSON 存到 mode `0600` 的暫存目錄，不得提交 git：
+5. a11yvillage client 仍需人工從 prod 匯出、匯入 dev。在主機上 clone 一份 SSO repo（只為了使用 `scripts/`），輸出 JSON 存到 mode `0600` 的暫存目錄，不得提交 git。prod 切換前從舊 stack 匯出（network `sso`，admin 在 `hydra-admin:4445`）；切換後改用新 prod（`HYDRA_DOCKER_NETWORK=sso-prod`、`HYDRA_ADMIN_URL=http://sso-hydra-admin-prod:4445`）：
 
 ```bash
 cd /path/to/SSO
 umask 077
 HYDRA_DOCKER_NETWORK=sso \
-HYDRA_ADMIN_URL=http://sso-hydra-admin:4445 \
+HYDRA_ADMIN_URL=http://hydra-admin:4445 \
 python3 scripts/export-hydra-client.py a11yvillage \
   --output /secure/temp/a11yvillage.json
 ```
@@ -198,41 +218,38 @@ HYDRA_ADMIN_URL=http://sso-hydra-admin-dev:4445 \
 sh scripts/update-hydra-client.sh
 ```
 
-prod 用 `HYDRA_DOCKER_NETWORK=sso`、`HYDRA_ADMIN_URL=http://sso-hydra-admin:4445`。
+新 prod 用 `HYDRA_DOCKER_NETWORK=sso-prod`、`HYDRA_ADMIN_URL=http://sso-hydra-admin-prod:4445`。
 
 ## D. prod 切換
 
 1. **加密 secret（人工，必須先做）**：在 Secrets Manager 建立 `prod/sso`（Plaintext JSON），填入舊 prod 主機實際使用的 `HYDRA_SYSTEM_SECRET`、`KRATOS_COOKIE_SECRET`、`KRATOS_CIPHER_SECRET`（以舊主機上的 `.env` 為準），以及 A.3 的四個 Google/Gmail key。prod 永遠不會自動產生這三個加密 secret；缺任何一個或 `KRATOS_CIPHER_SECRET` 不是 32 字元，playbook 會在第一個步驟、任何變更之前停止。不要用 workflow input 傳這些值（input 會出現在 Actions UI 與 log）。
 2. 在 SSO repo 執行 `upload-to-ecr`：`target_env=prod`、`build_target=all`。
 3. **準備（可在維護窗口前）**：執行 `Run Ansible`：`deploy_type=sso`、`deploy_site=prod`。它會補上 `OATHKEEPER_SHARED_SECRET`、`SSO_ADMIN_CLIENT_SECRET`、DSN，在 RDS 建立 `hydra`、`kratos` 與 `sso_hydra_prod`、`sso_kratos_prod`，然後在**暫停點**停止：`hydra`／`kratos` 還沒有 table，什麼都沒部署。這個 workflow 失敗是預期的。
-4. **匯入 dump（人工）**：進入維護狀態，停止舊站的 Kratos、Hydra 與會寫入這兩個 database 的服務，建立一致性 dump。dump **只包含 `kratos` 與 `hydra`**，不可包含 `mysql` 系統 database。使用互動式密碼或受控 login path，不要把密碼放在 command line：
+4. **停止舊 stack 並匯入 dump（人工，維護窗口）**：在舊 stack 的目錄執行 `docker compose stop`，停止它的**全部** container（包含 Traefik router 所在的 center、hydra、kratos、oathkeeper）。只用 `stop`，不要 `down`，保留 container 以便回退。此刻起到步驟 5 完成前，`sso.coseeing.org` 由 Traefik 回 404，這就是維護窗口。接著建立一致性 dump，**只包含 `kratos` 與 `hydra`**，不可包含 `mysql` 系統 database。使用互動式密碼或受控 login path，不要把密碼放在 command line：
 
    ```bash
    mysqldump --single-transaction --routines --triggers \
      --databases kratos hydra > sso-prod-YYYYMMDD.sql
    ```
 
-   檢查 dump 大小與 checksum，將它加密保存；以 RDS 管理帳號匯入 RDS 的 `kratos`、`hydra`（database 已由步驟 3 建立）。匯入完成前不要啟動新舊任何一套寫入服務。
-5. 再次執行 `Run Ansible`（`deploy_site=prod`）。暫停點通過後會跑 migration、啟動服務、建立 `sso-admin` client（舊資料裡若已有 `sso-admin` client 則不動它；此時 `SSO_ADMIN_CLIENT_SECRET` 與它不符，跑一次 F 節的 `sso-admin-client` 輪換即可對齊），並做健康檢查。
-6. DNS 切換前直接指定新 origin，依 E 節驗證。至少檢查：
-
-   ```bash
-   curl --resolve sso.coseeing.org:443:57.181.102.37 \
-     https://sso.coseeing.org/kratos/health/ready
-   curl --resolve sso.coseeing.org:443:57.181.102.37 \
-     https://sso.coseeing.org/.well-known/openid-configuration
-   ```
-
-   另外用 hosts 覆寫或同等受控方式驗證 center 密碼登入、2FA、Google 登入，以及 a11yvillage admin 登入。
-7. 全部驗證通過後，才把 Cloudflare 的 `sso.coseeing.org` origin 改到 `57.181.102.37`；持續觀察 Kratos、Hydra、center 與 Traefik log。
-8. 舊主機、加密 dump 與切換前備份保留數天。
+   檢查 dump 大小與 checksum，將它加密保存；以 RDS 管理帳號匯入 RDS 的 `kratos`、`hydra`（database 已由步驟 3 建立）。
+5. **切換**：再次執行 `Run Ansible`（`deploy_site=prod`）。暫停點通過後會跑 migration、啟動服務、建立 `sso-admin` client（舊資料裡若已有 `sso-admin` client 則不動它；此時 `SSO_ADMIN_CLIENT_SECRET` 與它不符，跑一次 F 節的 `sso-admin-client` 輪換即可對齊），並做健康檢查。因為舊 stack 已停止，沒有其他 container 路由 `sso.coseeing.org`，新 stack 直接掛上 router 開始回應。若 log 出現「deployed dark」，表示還有舊 container 在跑：停掉它們再重跑，不要手動改 label。
+6. 依 E 節直接在 `https://sso.coseeing.org` 驗證（同一台主機，不需要 `--resolve` 或改 DNS）。持續觀察 Kratos、Hydra、center 與 Traefik log。
+7. 不需要改 DNS 或 Cloudflare origin。
+8. 舊 stack 的 container（已停止）、加密 dump 與切換前備份保留數天。確認期結束、不再回退後，才 `docker compose down` 舊 stack，並刪除 Google 舊 client secret（A.3）。
 9. 穩定後立即依 F.3 做第一次輪換：舊值已在 git 歷史外洩。
 
-回退時先停止新寫入並評估切換後是否已有新使用者、2FA 或 OAuth 變更。若可接受回到切換前資料，將 Cloudflare origin 改回舊主機並啟動舊站；若必須保留新資料，先停機並規劃資料回搬，不能直接讓新舊 database 同時寫入。應用程式版本回退需在 SSO repo checkout 已知正常 commit，重新 push 同一個 `prod` tag，再重跑 `Run Ansible`。database migration 若不向下相容，使用切換前 RDS snapshot/dump 恢復，並保持完整停機窗口。
+回退：**一定先停新的，再啟動舊的**，否則兩個 stack 會同時回應 `sso.coseeing.org`（「是否對外」只在部署時判斷，`docker compose start` 舊 stack 不會讓新 stack 自動下線）。
+
+1. `cd /data/sso-prod && docker compose stop`。
+2. 評估切換後是否已有新使用者、2FA 或 OAuth 變更。可接受回到切換前資料，就在舊 stack 目錄 `docker compose start`；若必須保留新資料，先停機並規劃資料回搬，不能讓新舊 database 同時寫入。
+3. 舊 stack 在跑時，再執行 `Run Ansible`（prod）只會把新 stack 部署成不對外，不會搶走流量。
+
+應用程式版本回退需在 SSO repo checkout 已知正常 commit，重新 push 同一個 `prod` tag，再重跑 `Run Ansible`。database migration 若不向下相容，使用切換前 RDS snapshot/dump 恢復，並保持完整停機窗口。
 
 ## E. 驗證清單
 
-以 dev 為例（prod 換成 `sso.coseeing.org`，DNS 切換前用 `curl --resolve` 或 hosts 覆寫指向新 origin）。playbook 已在 Docker network 內檢查 Hydra admin ready、Kratos ready 與 issuer；下列項目需要人做：
+以 dev 為例（prod 換成 `sso.coseeing.org`；prod 與舊 stack 同主機，切換前新 prod 不對外，只有 playbook 的內部檢查，切換後才做下列檢查）。playbook 已在 Docker network 內檢查 Hydra admin ready、Kratos ready 與 issuer；下列項目需要人做：
 
 - `curl https://sso.dev.coseeing.org/kratos/health/ready` 回 200。
 - `curl https://sso.dev.coseeing.org/.well-known/openid-configuration` 的 `issuer` 是 `https://sso.dev.coseeing.org`。
@@ -291,7 +308,7 @@ Ory 的 secret 都是清單：第一個值負責加密／簽章，其餘只用�
 2. 同樣方式跑 `kratos-cookie`、`kratos-cipher`（各用自己的 id）。
 3. 每次之後驗證既有使用者登入、既有 session、Google、2FA、Hydra discovery、JWKS 與 a11yvillage client。
 4. 至少 7 天後跑 `drop-old-kratos-cookie`。`HYDRA_SYSTEM_SECRET_OLD`、`KRATOS_CIPHER_SECRET_OLD` 保留。
-5. Google OAuth client secret 與 Gmail app password 在 Google 主控台換新（新增新 secret／新 app password → 更新 `prod/sso` 對應 key → `sso_rotate=none` 重新部署 → 驗證 → 撤銷舊的）。這兩個不在 playbook 的輪換範圍內。
+5. Google OAuth：新環境從一開始就用 A.3 新增的第二個 client secret；舊 prod 下線後在 Google Cloud Console 刪除舊 secret（D.8）。Gmail：新環境用自己的 app password，舊的那組在舊 prod 下線後撤銷。這兩個不在 playbook 的輪換範圍內；之後要再換，同樣是新增 → 更新 `prod/sso`／`dev/sso` → `sso_rotate=none` 重新部署 → 驗證 → 刪除舊的。
 
 prod 的 DB 帳號、`OATHKEEPER_SHARED_SECRET` 與 `SSO_ADMIN_CLIENT_SECRET` 是切換時新產生的，沒有外洩，不需要第一次輪換。
 
@@ -300,28 +317,26 @@ prod 的 DB 帳號、`OATHKEEPER_SHARED_SECRET` 與 `SSO_ADMIN_CLIENT_SECRET` �
 SSO#18 刪除 SSO repo 提交的 `.env`、移除 demo 服務，本機 compose 改用打包映像。合併前必須：
 
 - 新環境（至少 dev；舊 prod 要被取代時，prod 切換也要完成）上線並通過 E 節驗證。
-- 確認舊部署怎麼更新：如果舊 prod 主機是在 repo checkout 上 `git pull && docker compose up -d`，合併後再 `git pull` 會**刪掉主機上被追蹤的 `.env`**，並換成新版 compose。舊主機下線前，停止從 `master` 拉更新，或先備份 `.env`。
+- 舊 prod 不受影響（負責人確認）：舊 prod 透過 devops 部署，不讀 SSO repo 提交的 `.env`，所以 SSO#18 刪除 `.env` 不會動到舊 prod 的設定。
 - 通知所有開發者預定合併時間。開發者本機要做的事寫在 SSO#18 的說明裡（備份 `.env`、`git pull`、還原、`docker compose down --remove-orphans && docker compose up -d --build`）。
 
 ## H. 疑難排解
 
-所有命令都在對應環境目錄執行：prod `/data/sso`，dev `/data/sso-dev`。
+所有命令都在對應環境目錄執行：prod `/data/sso-prod`，dev `/data/sso-dev`。
 
 - **playbook 一開始就回報沒有 Traefik**：確認 `/data/entry/entry/traefik.yml` 與既有 `entry` network。不要建立空檔繞過檢查；先修復 Traefik stack。
-- **Traefik 502**：執行 `docker compose ps`、`docker compose logs center kratos hydra`，確認服務不是 migration failure；再用 `docker network inspect entry` 與 `docker network inspect sso`（dev 用 `sso-dev`）確認 public services 同時加入正確網路。檢查 container 名稱是否為 prod 的 `sso-center`／`sso-kratos`／`sso-hydra`／`sso-oathkeeper`，或 dev 的 `sso-center-dev`／`sso-kratos-dev`／`sso-hydra-dev`／`sso-oathkeeper-dev`。`/hydra/admin`、`/kratos/admin` 回 401 是正常的（沒有帶 `sso.admin` token）；回 502 時看 `docker compose logs oathkeeper hydra-admin kratos-admin`。
-- **certresolver 在 Cloudflare proxy 後申請失敗**：Traefik 使用 TLS-ALPN challenge。暫時把該 hostname 切成 Cloudflare DNS only，等待憑證成功簽發後再恢復 proxy；同時檢查 443 可達與 `/data/entry/entry/traefik.yml` 中的 `sso`／`sso-dev` resolver。
+- **Traefik 502**：執行 `docker compose ps`、`docker compose logs center kratos hydra`，確認服務不是 migration failure；再用 `docker network inspect entry` 與 `docker network inspect sso-prod`（dev 用 `sso-dev`）確認 public services 同時加入正確網路。檢查 container 名稱是否為 prod 的 `sso-center-prod`／`sso-kratos-prod`／`sso-hydra-prod`／`sso-oathkeeper-prod`，或 dev 的 `sso-center-dev`／`sso-kratos-dev`／`sso-hydra-dev`／`sso-oathkeeper-dev`。`/hydra/admin`、`/kratos/admin` 回 401 是正常的（沒有帶 `sso.admin` token）；回 502 時看 `docker compose logs oathkeeper hydra-admin kratos-admin`。
+- **certresolver 在 Cloudflare proxy 後申請失敗**：Traefik 使用 TLS-ALPN challenge。暫時把該 hostname 切成 Cloudflare DNS only，等待憑證成功簽發後再恢復 proxy；同時檢查 443 可達與 `/data/entry/entry/traefik.yml` 中的 `sso--sso`（prod）／`sso-dev` resolver。
 - **`hydra-migrate` 或 `kratos-migrate` 失敗**：執行 `docker compose ps -a` 與 `docker compose logs hydra-migrate kratos-migrate`。核對 DSN database 名稱、URL encoding、RDS 3306 security group、帳號只對應自己的 database，以及 RDS TLS/連線限制。修正後重跑 `Run Ansible`，不要手動略過 migration 啟動主服務。
 - **Hydra JWKS、OAuth client secret 或登入資料解不開**：優先比對切換前的 `HYDRA_SYSTEM_SECRET`、`KRATOS_CIPHER_SECRET` 與 `KRATOS_COOKIE_SECRET`。立即恢復正確舊值或 `_OLD` 清單並重新部署；不要以重新產生 secret、刪除 JWKS 或重建 client 當成修復。
 - **playbook 第一步就停在 prod 加密 secret**：依 D.1 把三個值放進 `prod/sso` 再重跑；這一步之前沒有任何變更。
 - **playbook 停在「is not complete」**：訊息列出缺少的 key 名稱。Google/Gmail 由人填；DSN 缺少但 MySQL 帳號已存在時，要人工填入該帳號的 DSN（playbook 不知道它的密碼，也不會改它）。
 - **playbook 停在暫停點（prod 沒有 table）**：這是 D.4 的匯入步驟，匯入後重跑。
+- **log 出現「deployed dark」、新 prod 沒有回應**：還有其他 container 路由同一個 Host（log 列出名稱，通常是舊 stack）。確認要切換後停止它們，再重跑 `Run Ansible`。
 - **輪換中斷**：用**同一個** `sso_rotation_id` 重跑，會補完剩下的步驟，不會再產生新值。
-- **dev 與 prod 串錯環境**：檢查 internal URLs 是否使用 `sso-kratos{-dev}`、`sso-kratos-admin{-dev}`、`sso-hydra-admin{-dev}`，network 是否為 `sso` 或 `sso-dev`。不要改回 `http://kratos:...` 或 `http://hydra:...`，因為同主機的 Docker DNS 可能解析到另一個環境。
+- **dev、prod 與舊 stack 串錯環境**：檢查 internal URLs 是否使用 `sso-kratos-{prod,dev}`、`sso-kratos-admin-{prod,dev}`、`sso-hydra-admin-{prod,dev}`，network 是否為 `sso-prod` 或 `sso-dev`。不要改回 `http://kratos:...`、`http://hydra:...` 或 network `sso`：那是舊 stack 的名稱，同主機的 Docker DNS 會解析到舊 stack。
 - **映像檔看起來沒有更新**：先確認 `upload-to-ecr` 的 `target_env` 與 `Run Ansible` 的 `deploy_site` 相同，五個 repositories 的 tag 都已更新，再查看 Ansible 的 untag/pull 步驟。不要只重啟 container。
 
-## I. 待確認
+## I. 後續強化（不阻擋部署）
 
-1. 舊 prod 與新 prod 是否在同一台主機（A.5 的 network 與 router 衝突）。
-2. 舊 prod 主機怎麼部署、合併 SSO#18 後會不會自動拉到（G 節）。
-3. Google OAuth：為新環境新建 client，或在既有 client 新增 secret（A.3）。
-4. EC2 instance role 是否已有五個 ECR repository 的 pull 權限（A.2）。
+1. 收斂 EC2 role `coseeing-ec2-common` 的權限（A.2）：目前有 ECR push／管理、RDS／S3／VPC full access 與 `SecretsManagerReadWrite`，SSO 只需要五個 repository 的 pull。
