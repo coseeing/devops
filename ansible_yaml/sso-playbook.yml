@@ -5,10 +5,19 @@
   vars_files:
     - common/vars.yml
   vars:
-    docker_compose_dir: "/data/sso{{ project_postfix }}"
+    # Every name the new stack owns ends in -prod or -dev. The old SSO stack
+    # still runs on the same host (network `sso`, routers `*--sso`, project
+    # `sso`), so the new prod must not reuse a bare `sso` name anywhere.
+    sso_suffix: "{{ '-dev' if project_postfix == '-dev' else '-prod' }}"
+    sso_compose_project: "sso{{ sso_suffix }}"
+    docker_compose_dir: "/data/sso{{ sso_suffix }}"
     secret_name: "{{ 'dev' if project_postfix == '-dev' else 'prod' }}/sso"
-    traefik_certresolver: "sso{{ project_postfix }}"
-    traefik_router_prefix: "sso-service{{ project_postfix }}--"
+    # prod reuses the ACME resolver the old stack already uses for
+    # sso.coseeing.org, so the existing certificate is served from the first
+    # request after cutover. A resolver is certificate storage in Traefik's
+    # static config, not a route, so sharing it cannot make both stacks answer.
+    traefik_certresolver: "{{ 'sso-dev' if sso_suffix == '-dev' else 'sso--sso' }}"
+    traefik_router_prefix: "sso-service{{ sso_suffix }}--"
     project_name: sso
     image_name: "{{ ecr_location }}/sso-center:{{ deploy_tag }}"
     sso_other_images:
@@ -17,8 +26,11 @@
       - sso-kratos-schemas
       - sso-oathkeeper
     sso_environment: "{{ 'dev' if project_postfix == '-dev' else 'prod' }}"
-    sso_network: "sso{{ project_postfix }}"
-    sso_hydra_admin_url: "http://sso-hydra-admin{{ project_postfix }}:4445"
+    sso_network: "sso{{ sso_suffix }}"
+    sso_hydra_admin_url: "http://sso-hydra-admin{{ sso_suffix }}:4445"
+    # Set by the "Decide whether this stack may serve" task: false while any
+    # other running container routes the same Host, so both never answer.
+    sso_traefik_live: true
     sso_curl_image: curlimages/curl:8.7.1
     # coseeing-main RDS (MySQL 8.4). The admin login is the RDS-managed secret:
     # RDS rotates it, so it is read on every run and never copied elsewhere.
@@ -68,7 +80,7 @@
       - scope=sso.admin
       - --data-urlencode
       - "audience={{ sso_admin_audience }}"
-      - "http://sso-hydra{{ project_postfix }}:4444/oauth2/token"
+      - "http://sso-hydra{{ sso_suffix }}:4444/oauth2/token"
     # Explicit, opt-in rotation (Run Ansible inputs sso_rotate / sso_rotation_id).
     sso_rotate: none
     sso_rotation_id: ""
@@ -184,6 +196,36 @@
       set_fact:
         traefik_labels_oathkeeper: "{{ (sso_traefik_oathkeeper | replace_placeholders(domain, traefik_certresolver) | apply_prefix(traefik_router_prefix)) | flatten_to_labels }}"
 
+    - name: List running containers and their Traefik labels
+      ansible.builtin.command:
+        argv: [docker, ps, --format, "{% raw %}{{json .}}{% endraw %}"]
+      register: sso_docker_ps
+      changed_when: false
+      check_mode: false
+
+    # No backslashes in these patterns: Ansible and plain Jinja disagree on
+    # escape handling inside string literals, so [(] / [.] are used instead.
+    - name: Find other stacks that already route this SSO host
+      ansible.builtin.set_fact:
+        sso_other_routers: >-
+          {{ sso_docker_ps.stdout_lines | map('from_json')
+             | selectattr('Labels', 'search', 'Host[(]`' ~ (deploy_domain | regex_escape) ~ '`[)]')
+             | rejectattr('Labels', 'search', 'com[.]docker[.]compose[.]project=' ~ (sso_compose_project | regex_escape) ~ '(,|$)')
+             | map(attribute='Names') | list }}
+
+    - name: Decide whether this stack may serve {{ deploy_domain }}
+      ansible.builtin.set_fact:
+        sso_traefik_live: "{{ sso_other_routers | length == 0 }}"
+
+    - name: Report that the new stack is deployed dark
+      ansible.builtin.debug:
+        msg: >-
+          {{ sso_other_routers | join(', ') }} still route {{ deploy_domain }}. This
+          stack is deployed with traefik.enable=false on every container, so only
+          the existing stack answers. Cutover: stop that stack, then re-run Run
+          Ansible (docs/sso-online-deployment-sop.md section D).
+      when: not sso_traefik_live | bool
+
     - name: Read SSO secret from AWS Secrets Manager
       set_fact:
         secret_data: "{{ lookup('amazon.aws.aws_secret', secret_name, region=secret_region) | from_json }}"
@@ -198,7 +240,7 @@
           SSO_PUBLIC_ORIGIN=https://{{ deploy_domain }}
           LOG_LEVEL=info
           IMAGE_TAG={{ deploy_tag }}
-          POSTFIX={{ project_postfix }}
+          POSTFIX={{ sso_suffix }}
           HYDRA_DSN={{ secret_data.HYDRA_DSN }}
           KRATOS_DSN={{ secret_data.KRATOS_DSN }}
           {% for key in ['HYDRA_SYSTEM_SECRET', 'KRATOS_COOKIE_SECRET', 'KRATOS_CIPHER_SECRET'] %}
@@ -219,19 +261,20 @@
         dest: "{{ docker_compose_dir }}/docker-compose.yml"
         mode: "0644"
         content: |
+          name: {{ sso_compose_project }}
           services:
             hydra-migrate:
-              container_name: sso-hydra-migrate{{ project_postfix }}
+              container_name: sso-hydra-migrate{{ sso_suffix }}
               image: {{ ecr_location }}/sso-hydra:{{ deploy_tag }}
               environment:
                 DSN: ${HYDRA_DSN}
               command: ["migrate", "sql", "up", "-e", "--yes"]
               networks:
-                - sso{{ project_postfix }}
+                - sso{{ sso_suffix }}
               restart: on-failure
 
             hydra:
-              container_name: sso-hydra{{ project_postfix }}
+              container_name: sso-hydra{{ sso_suffix }}
               image: {{ ecr_location }}/sso-hydra:{{ deploy_tag }}
               depends_on:
                 hydra-migrate:
@@ -255,14 +298,14 @@
               # own, so it runs in hydra-admin, which never joins entry.
               command: ["serve", "-c", "/etc/config/hydra/hydra.yml", "public"]
               networks:
-                - sso{{ project_postfix }}
+                - sso{{ sso_suffix }}
                 - entry
-              labels: {{ (['traefik.enable=true', 'traefik.docker.network=entry', 'traefik.http.services.' + traefik_router_prefix + 'hydra.loadbalancer.server.port=4444'] + traefik_labels_hydra) | to_json }}
+              labels: {{ ((['traefik.enable=true', 'traefik.docker.network=entry', 'traefik.http.services.' + traefik_router_prefix + 'hydra.loadbalancer.server.port=4444'] + traefik_labels_hydra) if sso_traefik_live | bool else ['traefik.enable=false']) | to_json }}
               mem_limit: 256M
               restart: unless-stopped
 
             hydra-admin:
-              container_name: sso-hydra-admin{{ project_postfix }}
+              container_name: sso-hydra-admin{{ sso_suffix }}
               image: {{ ecr_location }}/sso-hydra:{{ deploy_tag }}
               depends_on:
                 hydra-migrate:
@@ -270,23 +313,23 @@
               environment: *hydra-env
               command: ["serve", "-c", "/etc/config/hydra/hydra.yml", "admin"]
               networks:
-                - sso{{ project_postfix }}
+                - sso{{ sso_suffix }}
               labels: ["traefik.enable=false"]
               mem_limit: 128M
               restart: unless-stopped
 
             kratos-migrate:
-              container_name: sso-kratos-migrate{{ project_postfix }}
+              container_name: sso-kratos-migrate{{ sso_suffix }}
               image: {{ ecr_location }}/sso-kratos:{{ deploy_tag }}
               environment:
                 DSN: ${KRATOS_DSN}
               command: ["-c", "/etc/config/kratos/kratos.yml", "migrate", "sql", "up", "-e", "--yes"]
               networks:
-                - sso{{ project_postfix }}
+                - sso{{ sso_suffix }}
               restart: on-failure
 
             kratos:
-              container_name: sso-kratos{{ project_postfix }}
+              container_name: sso-kratos{{ sso_suffix }}
               image: {{ ecr_location }}/sso-kratos:{{ deploy_tag }}
               depends_on:
                 kratos-migrate:
@@ -322,20 +365,20 @@
                 SELFSERVICE_FLOWS_LOGOUT_AFTER_DEFAULT_BROWSER_RETURN_URL: ${SSO_PUBLIC_ORIGIN}/center/welcome#signed_out
                 SELFSERVICE_FLOWS_LOGIN_UI_URL: ${SSO_PUBLIC_ORIGIN}/center/welcome
                 SELFSERVICE_FLOWS_REGISTRATION_UI_URL: ${SSO_PUBLIC_ORIGIN}/center/auth/registration
-                OAUTH2_PROVIDER_URL: http://sso-hydra-admin{{ project_postfix }}:4445
-                SERVE_ADMIN_BASE_URL: http://sso-kratos-admin{{ project_postfix }}:4434/
+                OAUTH2_PROVIDER_URL: http://sso-hydra-admin{{ sso_suffix }}:4445
+                SERVE_ADMIN_BASE_URL: http://sso-kratos-admin{{ sso_suffix }}:4434/
               # Public API only (admin bound to loopback by bind-public-only.yml);
               # the only courier, so mail is sent once.
               command: ["serve", "-c", "/etc/config/kratos/kratos.yml", "-c", "/etc/config/kratos/bind-public-only.yml", "--watch-courier"]
               networks:
-                - sso{{ project_postfix }}
+                - sso{{ sso_suffix }}
                 - entry
-              labels: {{ (['traefik.enable=true', 'traefik.docker.network=entry', 'traefik.http.services.' + traefik_router_prefix + 'kratos.loadbalancer.server.port=4433'] + traefik_labels_kratos) | to_json }}
+              labels: {{ ((['traefik.enable=true', 'traefik.docker.network=entry', 'traefik.http.services.' + traefik_router_prefix + 'kratos.loadbalancer.server.port=4433'] + traefik_labels_kratos) if sso_traefik_live | bool else ['traefik.enable=false']) | to_json }}
               mem_limit: 256M
               restart: unless-stopped
 
             kratos-admin:
-              container_name: sso-kratos-admin{{ project_postfix }}
+              container_name: sso-kratos-admin{{ sso_suffix }}
               image: {{ ecr_location }}/sso-kratos:{{ deploy_tag }}
               depends_on:
                 kratos-migrate:
@@ -343,18 +386,18 @@
               environment: *kratos-env
               command: ["serve", "-c", "/etc/config/kratos/kratos.yml", "-c", "/etc/config/kratos/bind-admin-only.yml"]
               networks:
-                - sso{{ project_postfix }}
+                - sso{{ sso_suffix }}
               labels: ["traefik.enable=false"]
               mem_limit: 256M
               restart: unless-stopped
 
             kratos-schemas:
-              container_name: sso-kratos-schemas{{ project_postfix }}
+              container_name: sso-kratos-schemas{{ sso_suffix }}
               image: {{ ecr_location }}/sso-kratos-schemas:{{ deploy_tag }}
               networks:
-                - sso{{ project_postfix }}
+                - sso{{ sso_suffix }}
                 - entry
-              labels: {{ (['traefik.enable=true', 'traefik.docker.network=entry', 'traefik.http.services.' + traefik_router_prefix + 'kratos-schemas.loadbalancer.server.port=80'] + traefik_labels_kratos_schemas) | to_json }}
+              labels: {{ ((['traefik.enable=true', 'traefik.docker.network=entry', 'traefik.http.services.' + traefik_router_prefix + 'kratos-schemas.loadbalancer.server.port=80'] + traefik_labels_kratos_schemas) if sso_traefik_live | bool else ['traefik.enable=false']) | to_json }}
               mem_limit: 32M
               restart: unless-stopped
 
@@ -363,7 +406,7 @@
             # use the service names hydra-admin / kratos-admin, which only
             # exist on this environment's sso network.
             oathkeeper:
-              container_name: sso-oathkeeper{{ project_postfix }}
+              container_name: sso-oathkeeper{{ sso_suffix }}
               image: {{ ecr_location }}/sso-oathkeeper:{{ deploy_tag }}
               command: serve --config /etc/oathkeeper/config.yml
               environment:
@@ -374,14 +417,14 @@
                 - hydra-admin
                 - kratos-admin
               networks:
-                - sso{{ project_postfix }}
+                - sso{{ sso_suffix }}
                 - entry
-              labels: {{ (['traefik.enable=true', 'traefik.docker.network=entry', 'traefik.http.services.' + traefik_router_prefix + 'oathkeeper.loadbalancer.server.port=4455'] + traefik_labels_oathkeeper) | to_json }}
+              labels: {{ ((['traefik.enable=true', 'traefik.docker.network=entry', 'traefik.http.services.' + traefik_router_prefix + 'oathkeeper.loadbalancer.server.port=4455'] + traefik_labels_oathkeeper) if sso_traefik_live | bool else ['traefik.enable=false']) | to_json }}
               mem_limit: 128M
               restart: unless-stopped
 
             center:
-              container_name: sso-center{{ project_postfix }}
+              container_name: sso-center{{ sso_suffix }}
               image: {{ image_name }}
               depends_on:
                 - kratos
@@ -391,23 +434,23 @@
               environment:
                 NODE_ENV: production
                 PORT: "3000"
-                NEXT_PUBLIC_ORY_SDK_URL: http://sso-kratos{{ project_postfix }}:4433
-                KRATOS_ADMIN_URL: http://sso-kratos-admin{{ project_postfix }}:4434
-                HYDRA_ADMIN_URL: http://sso-hydra-admin{{ project_postfix }}:4445
+                NEXT_PUBLIC_ORY_SDK_URL: http://sso-kratos{{ sso_suffix }}:4433
+                KRATOS_ADMIN_URL: http://sso-kratos-admin{{ sso_suffix }}:4434
+                HYDRA_ADMIN_URL: http://sso-hydra-admin{{ sso_suffix }}:4445
                 SSO_PUBLIC_ORIGIN: ${SSO_PUBLIC_ORIGIN}
                 REMEMBER_CONSENT_SESSION_FOR_SECONDS: "3600"
                 TRUSTED_CONSENT_CLIENT_IDS: ${TRUSTED_CONSENT_CLIENT_IDS:-}
               networks:
-                - sso{{ project_postfix }}
+                - sso{{ sso_suffix }}
                 - entry
-              labels: {{ (['traefik.enable=true', 'traefik.docker.network=entry', 'traefik.http.services.' + traefik_router_prefix + 'center.loadbalancer.server.port=3000'] + traefik_labels_list) | to_json }}
+              labels: {{ ((['traefik.enable=true', 'traefik.docker.network=entry', 'traefik.http.services.' + traefik_router_prefix + 'center.loadbalancer.server.port=3000'] + traefik_labels_list) if sso_traefik_live | bool else ['traefik.enable=false']) | to_json }}
               mem_limit: 384M
               restart: unless-stopped
 
           networks:
-            sso{{ project_postfix }}:
+            sso{{ sso_suffix }}:
               driver: bridge
-              name: sso{{ project_postfix }}
+              name: sso{{ sso_suffix }}
             entry:
               driver: bridge
               name: entry
