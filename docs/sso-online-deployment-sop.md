@@ -167,6 +167,7 @@ devops repository 的 GitHub Environment `a11y-village-production` 另需既有�
 | dev 清空（只在填了 `sso_dev_reset_id` 時） | 停止 dev stack，`DROP DATABASE` `hydra_dev`、`kratos_dev` | id 記在 `dev/sso`，同一個 id 只執行一次；只接受 dev，名單寫死為 `hydra_dev`、`kratos_dev` |
 | Database／帳號 | 建立 `hydra{,_dev}`、`kratos{,_dev}`（utf8mb4／utf8mb4_0900_ai_ci）與 `sso_{hydra,kratos}_{prod,dev}@'%'`，各自只有自己 database 的 `ALL` | `mysql_db state=present` 只建不改；帳號已存在就完全不碰（`update_password: on_create`） |
 | 暫停點 | prod，以及 dump 模式的 dev：兩個 database 若沒有任何 table 就停止 | 匯入 dump 後自然通過 |
+| dev dump 清除（dump 模式、匯入後第一次） | 服務啟動前清掉 prod 複製來的 session、flow、code、token（C.4） | 依最近的 reset id 記在 `dev/sso`，每次匯入只做一次；名單寫死在 `hydra_dev`、`kratos_dev` |
 | 完整性檢查 | 所有必要 key 都在才繼續；列出缺少的 key 名稱 | 唯讀 |
 | 是否對外 | 有其他執行中的 stack 也路由同一個 Host 時，新 stack 不掛 Traefik router（A.5） | 每次依當下狀態決定 |
 | 部署 | 寫 `.env`／compose、拉映像、`docker compose up`（含兩個 migrate container；dump 模式的 dev 另有 `sso-mailpit-dev`） | 與先前相同 |
@@ -194,7 +195,7 @@ dev 的資料來自 prod 的 mysqldump（只有 `kratos`、`hydra`），匯入 d
 
 - dev 有 prod 的真實使用者資料（email、密碼雜湊、2FA、Google 連結）。能進 dev 主機或 `hydra_dev`／`kratos_dev` 的人都看得到。
 - dev 必須使用與 prod **完全相同**的 `HYDRA_SYSTEM_SECRET`、`KRATOS_COOKIE_SECRET`、`KRATOS_CIPHER_SECRET`（含 `_OLD` 清單），否則 Hydra 解不開 JWKs，Kratos 解不開 OIDC token。拿到 dev 這三個值的人等於拿到 prod 的。
-- dev 的 Hydra 用 prod 的 JWK 私鑰簽 token，只是 issuer 不同（`https://sso.dev.coseeing.org`）。接 SSO 的服務一定要驗證 `iss`，否則會把 dev 簽的 token 當成 prod 的。dump 裡 prod 的 Kratos session 與 Hydra token 在 dev 也有效（同一組 secret），只是 cookie domain 不同。
+- dev 的 Hydra 用 prod 的 JWK 私鑰簽 token，只是 issuer 不同（`https://sso.dev.coseeing.org`）。接 SSO 的服務一定要驗證 `iss`，否則會把 dev 簽的 token 當成 prod 的。dump 裡 prod 的 Kratos session 與 Hydra token 在同一組 secret 下對 dev 也有效，所以 playbook 在匯入後第一次部署時會自動清掉它們（C.4）。
 - 之後 prod 每次輪換加密 secret，都要把新值同步到 `dev/sso`（F.4），否則 dev 的下一次部署會在 preflight 停下。
 
 playbook 的保護：
@@ -203,6 +204,7 @@ playbook 的保護：
 - 信一律進 `sso-mailpit-dev`，不寄給真人（A.3）；要寄真信必須另外設 `SSO_DEV_SEND_MAIL=true`。
 - 如果 `dev/sso` 帶有 prod 的加密 secret、`SSO_DEV_FROM_DUMP` 卻不是 `true`（例如有人刪了 variable），preflight 會停下，不會改回用 Gmail 對真實使用者寄信。
 - dev 上不能跑 `hydra-system`、`kratos-cookie`、`kratos-cipher`、`drop-old-kratos-cookie` 輪換：先輪換 prod，再複製到 dev。
+- 匯入後第一次部署、服務啟動前，自動清掉從 prod 複製來的登入 session、self-service flow、一次性 code／token 與 OAuth token，每次匯入只做一次（C.4）。
 
 dump 檔在別的地方產生（由能存取舊 prod database 的人），再以加密方式傳到 `coseeing-instance`（它能連到 RDS）匯入。目前負責人手上已有一份舊 prod 的 dump，**dev 用它就可以**；prod 切換則必須在維護窗口重新 dump（D.4）。這份 dump 是兩個檔、每個 database 一個、沒有用 `--databases`（mysqldump 8.0.43，來源 MySQL 8.0.43，2026-10-16）：`kratos` 26 個 table、`hydra` 16 個 table，含 `DROP TABLE IF EXISTS`，沒有 `GTID_PURGED`、`SQL_LOG_BIN`、`DEFINER`。兩者的 `schema_migration` 已在 v26.2.0 的最新版本（kratos `20260114175904000000`、hydra `20251202130532000001`），所以匯入後的 migration 應該不會做任何事。下面以這種形式為主，`--databases` 的單一檔案列為第二種情況。
 
@@ -238,7 +240,7 @@ docker run --rm -i -v "$PWD/rds-admin.cnf:/rds.cnf:ro" mysql:8.4 \
   mysql --defaults-extra-file=/rds.cnf -e 'DROP DATABASE IF EXISTS `hydra_dev`; DROP DATABASE IF EXISTS `kratos_dev`;'
 ```
 
-然後跑一次 `Run Ansible`（`deploy_site=dev`，`sso_dev_reset_id` 空白），它會重建空 database 並停在暫停點。
+然後跑一次 `Run Ansible`（`deploy_site=dev`，`sso_dev_reset_id` 空白），它會重建空 database 並停在暫停點。注意：手動清空不會產生新的 reset id，匯入後的 session 清除以「最近一次 reset id」判斷是否做過；第一次（從沒用 playbook 清空過）會以 `initial-restore` 執行，之後的手動清空＋匯入**不會**自動清除 session。所以重新匯入時請用 playbook 的 `sso_dev_reset_id`。
 
 ### C.3 檢查 dump 格式並改名匯入
 
@@ -339,7 +341,14 @@ docker run --rm -i -v "$PWD/rds-admin.cnf:/rds.cnf:ro" mysql:8.4 \
 
 ### C.4 部署
 
-1. `Run Ansible`：`deploy_type=sso`、`deploy_site=dev`，`sso_dev_reset_id` **空白**。暫停點通過後，migrate containers 把 dump 的 schema 升到目前版本，服務啟動；dump 帶來的 `sso-admin` client 會改成 `dev/sso` 的 `SSO_ADMIN_CLIENT_SECRET`（不影響 prod）。
+1. `Run Ansible`：`deploy_type=sso`、`deploy_site=dev`，`sso_dev_reset_id` **空白**。暫停點通過後：
+   - **清除從 prod 複製來的 session 與 token**（服務啟動前，只動 `hydra_dev`、`kratos_dev`）。清掉的 table（Kratos／Hydra v26.2.0 schema）：
+     - `kratos_dev`：`sessions`、`session_devices`、`session_token_exchanges`、`continuity_containers`、`selfservice_login_flows`、`selfservice_registration_flows`、`selfservice_recovery_flows`、`selfservice_settings_flows`、`selfservice_verification_flows`、`selfservice_errors`、`identity_login_codes`、`identity_registration_codes`、`identity_recovery_codes`、`identity_recovery_tokens`、`identity_verification_codes`、`identity_verification_tokens`。
+     - `hydra_dev`：`hydra_oauth2_access`、`hydra_oauth2_refresh`、`hydra_oauth2_code`、`hydra_oauth2_oidc`、`hydra_oauth2_pkce`、`hydra_oauth2_device_auth_codes`、`hydra_oauth2_logout_request`、`hydra_oauth2_authentication_session`，以及 `hydra_oauth2_flow` 中**沒有**記住 consent 的列（`consent_remember` 不為 1）。
+     - 保留：identities、credentials、verifiable／recovery addresses、courier messages（只會送進 mailpit）、Hydra clients、JWKs、記住的 consent、pairwise subject 對照（`hydra_oauth2_obfuscated_authentication_session`）、trusted JWT bearer issuers、JTI blacklist。
+     - 每次匯入只清一次：以最近一次 `sso_dev_reset_id`（從沒用 playbook 清空過則為 `initial-restore`）為 id 記進 `dev/sso` 的 `SSO_ROTATION_IDS`（`dev-dump-cleanup`），之後重跑不會刪掉在 dev 上新建立的 session。dump 裡沒有的 table 會略過。
+   - migrate containers 把 dump 的 schema 升到目前版本，服務啟動；dump 帶來的 `sso-admin` client 會改成 `dev/sso` 的 `SSO_ADMIN_CLIENT_SECRET`（不影響 prod）。
+   - 結果：prod 的使用者在 dev 上要重新登入；記住過的 consent 仍有效。
 2. 讀信（驗證信、復原信都在 mailpit，不會寄出）：
 
    ```bash
@@ -529,6 +538,7 @@ SSO#18 刪除 SSO repo 提交的 `.env`、移除 demo 服務，本機 compose �
 - **dev 停在「dev filled from a prod dump to use exactly prod's encryption secrets」**：訊息列出和 `prod/sso` 不同的 key 名稱。依 C.1 步驟 3（或 prod 輪換後依 F.4）把三個值與 `_OLD` 原樣複製到 `dev/sso` 再重跑；這一步之前沒有任何變更。
 - **dev 停在「holds values of prod's Hydra/Kratos encryption secrets」**：`dev/sso` 用的是 prod 的 secret，但 `SSO_DEV_FROM_DUMP` 不是 `true`（variable 被刪掉或打錯）。把它設回 `true`；真的要改回空 database 的 dev，依 C.6。
 - **`sso_dev_reset_id` 沒有清空 database**：同一個 id 只執行一次（log 有「was already used」）。要再清空一次就換新的 id。
+- **dev 匯入後 session 沒有被清掉**：log 的「Clear the sessions and tokens copied from prod」被略過，表示這次匯入對應的 id 已記在 `dev/sso` 的 `SSO_ROTATION_IDS.dev-dump-cleanup`（通常是手動清空後重新匯入，沒有新的 reset id）。用新的 `sso_dev_reset_id` 清空、重新匯入、再部署。
 - **dev 的信沒有出現在 mailpit**：`docker compose logs --no-log-prefix kratos | grep -i courier`、`docker compose ps mailpit`。不要為了測試改成 `SSO_DEV_SEND_MAIL=true`：收件人是 prod 的真實使用者。之後從 dump 模式改成寄真信時，`mailpit` container 會留著（compose 不移除孤兒 container），執行 `docker rm -f sso-mailpit-dev` 移除即可。
 - **log 出現「deployed dark」、新 stack 沒有回應**：這台主機上還有其他 container 路由同一個 Host（log 列出名稱）。舊 prod 在另一台主機，正常不會發生；查清楚那些 container 是什麼再停止，然後重跑 `Run Ansible`。
 - **輪換中斷**：用**同一個** `sso_rotation_id` 重跑，會補完剩下的步驟，不會再產生新值。

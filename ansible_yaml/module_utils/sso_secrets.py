@@ -65,11 +65,12 @@ ROTATIONS: Dict[str, Tuple[str, Optional[str]]] = {
     "db-passwords": ("stage-db", None),
     "sso-admin-client": ("stage-admin", None),
     "drop-old-kratos-cookie": ("drop", "KRATOS_COOKIE_SECRET"),
-    # Not a rotation: only records the id so a dev database reset runs once.
+    # Not rotations: only record the id so a one-shot dev step runs once.
     "dev-db-reset": ("record", None),
+    "dev-dump-cleanup": ("record", None),
 }
 # One-shot actions that are only allowed in one environment.
-ACTION_ENVIRONMENTS = {"dev-db-reset": "dev"}
+ACTION_ENVIRONMENTS = {"dev-db-reset": "dev", "dev-dump-cleanup": "dev"}
 
 _DSN_RE = re.compile(
     r"^mysql://(?P<user>[^:@/]+):(?P<password>[^@]*)@tcp\("

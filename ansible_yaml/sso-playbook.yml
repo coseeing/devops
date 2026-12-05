@@ -158,6 +158,13 @@
       ansible.builtin.include_tasks: sso/database.yml
       when: sso_manage_databases | bool
 
+    # After the pause point passed (dump restored), before the services start.
+    - name: Clear sessions and tokens copied from prod (dev dump mode, once per restore)
+      ansible.builtin.include_tasks: sso/dump-cleanup.yml
+      when:
+        - sso_dump_mode | bool
+        - sso_manage_databases | bool
+
     - name: Read SSO secret key status after bootstrap (read only)
       sso_secret:
         op: check

@@ -232,8 +232,9 @@ def test_dev_db_reset_only_records_its_id_and_only_on_dev() -> None:
     _, applied = s.plan_rotation(desired, "dev-db-reset", "reset-1", environment="dev")
     assert applied
     for env in ("prod", None):
-        with pytest.raises(s.SecretPlanError):
-            s.plan_rotation(current, "dev-db-reset", "reset-2", environment=env)
+        for action in ("dev-db-reset", "dev-dump-cleanup"):
+            with pytest.raises(s.SecretPlanError):
+                s.plan_rotation(current, action, "reset-2", environment=env)
 
 
 # --- module against a mocked Secrets Manager -------------------------------
@@ -348,3 +349,12 @@ def test_module_refuses_a_dev_db_reset_on_prod(secretsmanager) -> None:
     with pytest.raises(s.SecretPlanError):
         module.run(params(op="rotate", secret_id="prod/sso", environment="prod",
                           action="dev-db-reset", rotation_id="r1"), secretsmanager, False)
+
+
+def test_module_reports_recorded_ids_but_no_values(secretsmanager) -> None:
+    module = load_module()
+    module.run(params(op="bootstrap"), secretsmanager, False)
+    module.run(params(op="rotate", action="dev-db-reset", rotation_id="r1"), secretsmanager, False)
+    module.run(params(op="rotate", action="dev-dump-cleanup", rotation_id="r1"), secretsmanager, False)
+    result = module.run(params(op="check"), secretsmanager, False)
+    assert result["rotation_ids"] == {"dev-db-reset": ["r1"], "dev-dump-cleanup": ["r1"]}

@@ -37,6 +37,7 @@ options:
 
 from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils.sso_secrets import (
+    ROTATION_STATE_KEY,
     SecretPlanError,
     compare_encryption,
     db_accounts,
@@ -105,6 +106,9 @@ def run(params, client, check_mode):
     final = desired or {}
     result["missing"] = missing_keys(final)
     result["pending"] = sorted(key for key in final if key.endswith("_NEXT"))
+    # Ids only (never secret values): which one-shot actions already ran.
+    result["rotation_ids"] = {action: list(ids or []) for action, ids in
+                              (final.get(ROTATION_STATE_KEY) or {}).items()}
     if params.get("compare_secret_id"):
         result["compare"] = compare_encryption(
             final if current is not None else None,
