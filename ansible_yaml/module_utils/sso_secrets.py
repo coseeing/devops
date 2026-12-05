@@ -7,6 +7,7 @@ AWS. The rules that keep re-runs safe live here:
   value that is already set;
 * prod never generates the Hydra/Kratos encryption secrets, because prod
   data restored from the old deployment can only be read with the old values;
+  neither does dev when it is filled from a prod dump (it must use prod's);
 * a rotation records its rotation id, and the same id never rotates twice.
 """
 
@@ -22,7 +23,8 @@ from urllib.parse import quote, unquote
 ALPHABET = string.ascii_letters + string.digits
 
 # Ory encryption/signing secrets. Prod must bring the values from the old
-# deployment; dev generates them.
+# deployment; dev generates them, unless dev is filled from a prod dump, in
+# which case dev must hold exactly prod's values (current and _OLD lists).
 ENCRYPTION_KEYS = (
     "HYDRA_SYSTEM_SECRET",
     "KRATOS_COOKIE_SECRET",
@@ -63,7 +65,12 @@ ROTATIONS: Dict[str, Tuple[str, Optional[str]]] = {
     "db-passwords": ("stage-db", None),
     "sso-admin-client": ("stage-admin", None),
     "drop-old-kratos-cookie": ("drop", "KRATOS_COOKIE_SECRET"),
+    # Not rotations: only record the id so a one-shot dev step runs once.
+    "dev-db-reset": ("record", None),
+    "dev-dump-cleanup": ("record", None),
 }
+# One-shot actions that are only allowed in one environment.
+ACTION_ENVIRONMENTS = {"dev-db-reset": "dev", "dev-dump-cleanup": "dev"}
 
 _DSN_RE = re.compile(
     r"^mysql://(?P<user>[^:@/]+):(?P<password>[^@]*)@tcp\("
@@ -147,6 +154,38 @@ def missing_keys(secret: Optional[Dict[str, Any]]) -> Dict[str, List[str]]:
     }
 
 
+def encryption_values(secret: Optional[Dict[str, Any]], key: str) -> List[str]:
+    """[current] + _OLD list of one encryption key, as Ory receives it."""
+    secret = secret or {}
+    head = [str(secret[key])] if is_set(secret, key) else []
+    try:
+        tail = value_list(secret.get(key + "_OLD"))
+    except SecretPlanError:
+        tail = []
+    return head + tail
+
+
+def compare_encryption(secret: Optional[Dict[str, Any]],
+                       reference: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compare the encryption keys of two secrets. Returns names, never values.
+
+    `mismatch` lists the keys whose current value or _OLD list differs from
+    the reference; `shared` is true when any value of one appears anywhere in
+    the other (a sign that dev was set up with prod's secrets).
+    """
+    mismatch = []
+    shared = False
+    for key in ENCRYPTION_KEYS:
+        mine = encryption_values(secret, key)
+        theirs = encryption_values(reference, key)
+        if not mine or mine != theirs:
+            mismatch.append(key)
+        if set(mine) & set(theirs):
+            shared = True
+    return {"reference_exists": reference is not None, "mismatch": mismatch,
+            "shared": shared}
+
+
 def plan_bootstrap(
     current: Optional[Dict[str, Any]],
     environment: str,
@@ -154,12 +193,15 @@ def plan_bootstrap(
     db_host: str = "",
     db_port: int = 3306,
     gen: Generator = generate,
+    generate_encryption: bool = True,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """Return (desired secret, names of keys added). Never changes a set key.
 
     `databases` maps a DSN key (HYDRA_DSN / KRATOS_DSN) to {user, database}.
     DSNs are only generated when databases and db_host are given, i.e. when
     the playbook will also create the matching MySQL user.
+    Encryption secrets are only generated for dev, and only while
+    `generate_encryption` is true (false when dev is filled from a prod dump).
     """
     if environment not in ("prod", "dev"):
         raise SecretPlanError("environment must be prod or dev")
@@ -171,7 +213,7 @@ def plan_bootstrap(
             desired[key] = value
             added.append(key)
 
-    if environment == "dev":
+    if environment == "dev" and generate_encryption:
         for key in ENCRYPTION_KEYS:
             add(key, gen(SECRET_LENGTH))
     for key, length in GENERATED_KEYS.items():
@@ -200,6 +242,7 @@ def plan_rotation(
     action: str,
     rotation_id: str,
     gen: Generator = generate,
+    environment: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """Return (desired secret, already_applied).
 
@@ -208,6 +251,9 @@ def plan_rotation(
     """
     if action not in ROTATIONS:
         raise SecretPlanError("unknown rotation action: " + str(action))
+    allowed = ACTION_ENVIRONMENTS.get(action)
+    if allowed and environment != allowed:
+        raise SecretPlanError(action + " is only allowed for " + allowed)
     if not ROTATION_ID_PATTERN.match(rotation_id or ""):
         raise SecretPlanError("rotation id must match " + ROTATION_ID_PATTERN.pattern)
     if rotation_id in rotation_ids(current, action):

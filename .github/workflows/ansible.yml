@@ -44,6 +44,11 @@ on:
         required: false
         type: string
         default: ""
+      sso_dev_reset_id:
+        description: "sso dev only: DROP and recreate hydra_dev/kratos_dev; unique id, e.g. dev-db-reset-2026-12-06 (same id never resets twice; see SOP section C)"
+        required: false
+        type: string
+        default: ""
 
 jobs:
   deploy:
@@ -136,11 +141,13 @@ jobs:
           echo "deploy_domain=$DOMAIN" >> $GITHUB_OUTPUT
           echo "Using deploy_domain: $DOMAIN"
 
-      - name: Validate SSO rotation inputs
+      - name: Validate SSO rotation and reset inputs
         env:
           DEPLOY_TYPE: ${{ github.event.inputs.deploy_type }}
           SSO_ROTATE: ${{ github.event.inputs.sso_rotate }}
           SSO_ROTATION_ID: ${{ github.event.inputs.sso_rotation_id }}
+          SSO_DEV_RESET_ID: ${{ github.event.inputs.sso_dev_reset_id }}
+          DEPLOY_SITE: ${{ github.event.inputs.deploy_site }}
         run: |
           SSO_ROTATE="${SSO_ROTATE:-none}"
           if [ "$SSO_ROTATE" != "none" ] && [ "$DEPLOY_TYPE" != "sso" ]; then
@@ -150,6 +157,16 @@ jobs:
           if [ "$SSO_ROTATE" != "none" ] && ! printf '%s' "$SSO_ROTATION_ID" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'; then
             echo "Error: sso_rotation_id is required for a rotation (letters, digits, . _ -, up to 64 characters)"
             exit 1
+          fi
+          if [ -n "$SSO_DEV_RESET_ID" ]; then
+            if [ "$DEPLOY_TYPE" != "sso" ] || [ "$DEPLOY_SITE" != "dev" ]; then
+              echo "Error: sso_dev_reset_id only applies to deploy_type=sso, deploy_site=dev"
+              exit 1
+            fi
+            if ! printf '%s' "$SSO_DEV_RESET_ID" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'; then
+              echo "Error: sso_dev_reset_id must be letters, digits, . _ - (up to 64 characters)"
+              exit 1
+            fi
           fi
 
       - name: Run Ansible Playbook
@@ -161,6 +178,12 @@ jobs:
           ANSIBLE_SSH_ARGS: "-C -o ControlMaster=auto -o ControlPersist=60s -o ServerAliveInterval=30 -o ServerAliveCountMax=6"
           SSO_ROTATE: ${{ github.event.inputs.sso_rotate }}
           SSO_ROTATION_ID: ${{ github.event.inputs.sso_rotation_id }}
+          SSO_DEV_RESET_ID: ${{ github.event.inputs.sso_dev_reset_id }}
+          # Persistent per-repository settings (Settings -> Variables), not
+          # per-run inputs, so a later normal dev deploy keeps dump mode and
+          # never starts mailing the real users restored into dev.
+          SSO_DEV_FROM_DUMP: ${{ vars.SSO_DEV_FROM_DUMP }}
+          SSO_DEV_SEND_MAIL: ${{ vars.SSO_DEV_SEND_MAIL }}
         run: |
           source venv/bin/activate
 
@@ -185,4 +208,7 @@ jobs:
             -e "project_postfix=$POSTFIX" \
             -e "sso_rotate=${SSO_ROTATE:-none}" \
             -e "sso_rotation_id=$SSO_ROTATION_ID" \
+            -e "sso_dev_reset_id=$SSO_DEV_RESET_ID" \
+            -e "sso_dev_from_dump=$( [ "$SSO_DEV_FROM_DUMP" = "true" ] && echo true || echo false )" \
+            -e "sso_dev_send_mail=$( [ "$SSO_DEV_SEND_MAIL" = "true" ] && echo true || echo false )" \
             ansible_yaml/${{ github.event.inputs.deploy_type }}-playbook.yml

@@ -178,6 +178,65 @@ def test_secret_values_filter_orders_current_first() -> None:
     assert sso_secret_values({"K": "new"}, "K") == ["new"]
 
 
+# --- dev filled from a prod dump ------------------------------------------
+
+PROD_ENCRYPTION = {
+    "HYDRA_SYSTEM_SECRET": "p-hydra", "HYDRA_SYSTEM_SECRET_OLD": ["p-hydra-old"],
+    "KRATOS_COOKIE_SECRET": "p-cookie",
+    "KRATOS_CIPHER_SECRET": "p" * 32,
+}
+
+
+def test_dev_dump_bootstrap_never_generates_encryption_secrets() -> None:
+    secret, added = s.plan_bootstrap(None, "dev", DATABASES, "rds.example",
+                                     gen=counter_gen(), generate_encryption=False)
+    assert not set(added) & set(s.ENCRYPTION_KEYS)
+    assert s.missing_keys(secret)["encryption"] == list(s.ENCRYPTION_KEYS)
+    # prod never generates them, whatever the flag says.
+    secret, added = s.plan_bootstrap(None, "prod", gen=counter_gen(), generate_encryption=True)
+    assert not set(added) & set(s.ENCRYPTION_KEYS)
+
+
+def test_compare_encryption_requires_exact_copy_including_old_lists() -> None:
+    same = s.compare_encryption(dict(PROD_ENCRYPTION), PROD_ENCRYPTION)
+    assert same == {"reference_exists": True, "mismatch": [], "shared": True}
+    # A single _OLD string equals a one-item list (same as Ory receives it).
+    as_string = dict(PROD_ENCRYPTION, HYDRA_SYSTEM_SECRET_OLD="p-hydra-old")
+    assert s.compare_encryption(as_string, PROD_ENCRYPTION)["mismatch"] == []
+    # Missing _OLD list (prod rotated, dev not re-synced) is a mismatch.
+    stale = {k: v for k, v in PROD_ENCRYPTION.items() if k != "HYDRA_SYSTEM_SECRET_OLD"}
+    result = s.compare_encryption(stale, PROD_ENCRYPTION)
+    assert result["mismatch"] == ["HYDRA_SYSTEM_SECRET"] and result["shared"]
+    # An extra _OLD that prod does not have is a mismatch too.
+    extra = dict(PROD_ENCRYPTION, KRATOS_COOKIE_SECRET_OLD=["dev-only"])
+    assert s.compare_encryption(extra, PROD_ENCRYPTION)["mismatch"] == ["KRATOS_COOKIE_SECRET"]
+
+
+def test_compare_encryption_with_generated_dev_secrets_shares_nothing() -> None:
+    result = s.compare_encryption(complete_dev_secret(), PROD_ENCRYPTION)
+    assert result["mismatch"] == list(s.ENCRYPTION_KEYS) and not result["shared"]
+    missing = s.compare_encryption(None, None)
+    assert missing == {"reference_exists": False, "mismatch": list(s.ENCRYPTION_KEYS),
+                       "shared": False}
+    output = json.dumps(s.compare_encryption(dict(PROD_ENCRYPTION), PROD_ENCRYPTION))
+    assert "p-hydra" not in output and "p" * 32 not in output
+
+
+def test_dev_db_reset_only_records_its_id_and_only_on_dev() -> None:
+    current = complete_dev_secret()
+    desired, applied = s.plan_rotation(current, "dev-db-reset", "reset-1", environment="dev")
+    assert not applied
+    assert desired.pop(s.ROTATION_STATE_KEY) == {"dev-db-reset": ["reset-1"]}
+    assert desired == current
+    desired, _ = s.plan_rotation(current, "dev-db-reset", "reset-1", environment="dev")
+    _, applied = s.plan_rotation(desired, "dev-db-reset", "reset-1", environment="dev")
+    assert applied
+    for env in ("prod", None):
+        for action in ("dev-db-reset", "dev-dump-cleanup"):
+            with pytest.raises(s.SecretPlanError):
+                s.plan_rotation(current, action, "reset-2", environment=env)
+
+
 # --- module against a mocked Secrets Manager -------------------------------
 
 def load_module():
@@ -264,3 +323,38 @@ def test_module_rotation_is_applied_once(secretsmanager) -> None:
                        secretsmanager, False)
     assert again["already_applied"] and not again["changed"]
     assert stored(secretsmanager) == after
+
+
+def test_module_compares_dev_with_prod_without_returning_values(secretsmanager) -> None:
+    secretsmanager.create_secret(Name="prod/sso", SecretString=json.dumps(PROD_ENCRYPTION))
+    secretsmanager.create_secret(Name="dev/sso", SecretString=json.dumps(PROD_ENCRYPTION))
+    module = load_module()
+    result = module.run(params(op="check", compare_secret_id="prod/sso"), secretsmanager, False)
+    assert result["compare"] == {"reference_exists": True, "mismatch": [], "shared": True}
+    assert "p-hydra" not in json.dumps(result)
+    result = module.run(params(op="check"), secretsmanager, False)
+    assert "compare" not in result
+
+
+def test_module_dump_bootstrap_keeps_encryption_keys_missing(secretsmanager) -> None:
+    module = load_module()
+    result = module.run(params(op="bootstrap", generate_encryption=False), secretsmanager, False)
+    assert result["missing"]["encryption"] == list(s.ENCRYPTION_KEYS)
+    assert not set(stored(secretsmanager)) & set(s.ENCRYPTION_KEYS)
+
+
+def test_module_refuses_a_dev_db_reset_on_prod(secretsmanager) -> None:
+    secretsmanager.create_secret(Name="prod/sso", SecretString=json.dumps(PROD_ENCRYPTION))
+    module = load_module()
+    with pytest.raises(s.SecretPlanError):
+        module.run(params(op="rotate", secret_id="prod/sso", environment="prod",
+                          action="dev-db-reset", rotation_id="r1"), secretsmanager, False)
+
+
+def test_module_reports_recorded_ids_but_no_values(secretsmanager) -> None:
+    module = load_module()
+    module.run(params(op="bootstrap"), secretsmanager, False)
+    module.run(params(op="rotate", action="dev-db-reset", rotation_id="r1"), secretsmanager, False)
+    module.run(params(op="rotate", action="dev-dump-cleanup", rotation_id="r1"), secretsmanager, False)
+    result = module.run(params(op="check"), secretsmanager, False)
+    assert result["rotation_ids"] == {"dev-db-reset": ["r1"], "dev-dump-cleanup": ["r1"]}

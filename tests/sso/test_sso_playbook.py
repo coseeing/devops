@@ -57,7 +57,7 @@ def play_var(name: str, **context: object) -> str:
 
 
 def render_compose(secret_data: dict[str, str] | None = None, postfix: str = "-dev",
-                   live: bool = True) -> str:
+                   live: bool = True, mail_sink: bool = False) -> str:
     task = named_task("Write SSO Compose file")
     suffix = play_var("sso_suffix", project_postfix=postfix)
     return render_template(
@@ -69,6 +69,8 @@ def render_compose(secret_data: dict[str, str] | None = None, postfix: str = "-d
         sso_suffix=suffix,
         sso_compose_project=play_var("sso_compose_project", sso_suffix=suffix),
         sso_traefik_live=live,
+        sso_mail_sink=mail_sink,
+        sso_mailpit_image=load_play()["vars"]["sso_mailpit_image"],
         image_name="622913514517.dkr.ecr.ap-northeast-1.amazonaws.com/sso-center:dev",
         secret_data=secret_data or BASE_SECRET,
         traefik_router_prefix=play_var("traefik_router_prefix", sso_suffix=suffix),
@@ -224,6 +226,30 @@ def test_public_and_admin_apis_run_in_separate_containers() -> None:
     assert "/etc/config/kratos/bind-admin-only.yml" in services["kratos-admin"]["command"]
     assert "--watch-courier" not in services["kratos-admin"]["command"]
     assert services["kratos-admin"]["environment"] == services["kratos"]["environment"]
+
+
+def test_default_mail_goes_through_gmail_without_a_sink() -> None:
+    services = yaml.safe_load(render_compose())["services"]
+    assert "mailpit" not in services
+    assert "smtp.gmail.com:587" in services["kratos"]["environment"]["COURIER_SMTP_CONNECTION_URI"]
+    assert set(services["kratos"]["depends_on"]) == {"kratos-migrate"}
+
+
+def test_dev_dump_mode_sends_every_mail_to_mailpit() -> None:
+    services = yaml.safe_load(render_compose(mail_sink=True))["services"]
+    kratos = services["kratos"]
+    uri = kratos["environment"]["COURIER_SMTP_CONNECTION_URI"]
+    assert uri == "smtp://sso-mailpit-dev:1025/?disable_starttls=true"
+    assert "gmail" not in uri
+    assert services["kratos-admin"]["environment"] == kratos["environment"]
+    assert "--watch-courier" in kratos["command"]
+    assert kratos["depends_on"]["mailpit"] == {"condition": "service_started"}
+    mailpit = services["mailpit"]
+    assert mailpit["container_name"] == "sso-mailpit-dev"
+    assert mailpit["image"].startswith("axllent/mailpit:v")
+    assert mailpit["networks"] == ["sso-dev"]
+    assert mailpit["labels"] == ["traefik.enable=false"]
+    assert "ports" not in mailpit
 
 
 def test_oauth_sign_in_returns_to_hydra() -> None:

@@ -31,6 +31,57 @@
   changed_when: true
   no_log: true
 
+# A restored prod dump brings prod's sso-admin client, whose secret is prod's.
+# dev keeps its own SSO_ADMIN_CLIENT_SECRET: set it on the restored client.
+- name: Align the restored sso-admin client with dev's secret (dev dump mode)
+  when:
+    - sso_dump_mode | bool
+    - sso_admin_client_lookup.stdout == '200'
+    - sso_rotate != 'sso-admin-client'
+  block:
+    - name: Check whether Hydra accepts dev's sso-admin secret
+      ansible.builtin.command:
+        argv: "{{ sso_admin_token_check_argv }}"
+        stdin: 'user = "{{ sso_admin_client_id }}:{{ secret_data.SSO_ADMIN_CLIENT_SECRET }}"'
+      register: sso_admin_dev_token
+      # Hydra public may still be starting (curl prints 000 until it answers).
+      until: sso_admin_dev_token.stdout not in ['', '000']
+      retries: 24
+      delay: 5
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Read the restored sso-admin client definition
+      ansible.builtin.command:
+        argv: [docker, run, --rm, --network, "{{ sso_network }}", "{{ sso_curl_image }}",
+               --fail, --silent, --show-error,
+               "{{ sso_hydra_admin_url }}/admin/clients/{{ sso_admin_client_id }}"]
+      register: sso_admin_client_restored
+      changed_when: false
+      when: sso_admin_dev_token.stdout != '200'
+
+    - name: Set dev's secret on the restored sso-admin client
+      ansible.builtin.command:
+        argv: [docker, run, --rm, -i, --network, "{{ sso_network }}", "{{ sso_curl_image }}",
+               --fail, --silent, --show-error, --output, /dev/null,
+               -X, PUT, -H, "Content-Type: application/json", --data-binary, "@-",
+               "{{ sso_hydra_admin_url }}/admin/clients/{{ sso_admin_client_id }}"]
+        stdin: "{{ sso_admin_client_restored.stdout | from_json | combine({'client_secret': secret_data.SSO_ADMIN_CLIENT_SECRET}) | to_json }}"
+      when: sso_admin_dev_token.stdout != '200'
+      changed_when: true
+      no_log: true
+
+    - name: Verify Hydra issues a token with dev's sso-admin secret
+      ansible.builtin.command:
+        argv: "{{ sso_admin_token_check_argv }}"
+        stdin: 'user = "{{ sso_admin_client_id }}:{{ secret_data.SSO_ADMIN_CLIENT_SECRET }}"'
+      register: sso_admin_dev_token_after
+      changed_when: false
+      failed_when: sso_admin_dev_token_after.stdout != '200'
+      when: sso_admin_dev_token.stdout != '200'
+      no_log: true
+
 - name: Rotate the sso-admin client secret
   when:
     - sso_rotate == 'sso-admin-client'

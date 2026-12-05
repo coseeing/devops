@@ -1,0 +1,140 @@
+# dev filled from a prod dump: clear the login sessions, self-service flows,
+# one-time codes and OAuth tokens copied from prod, so nothing issued by prod
+# is accepted on dev. Runs after the pause point has passed (the dump is
+# restored) and before docker compose starts the services, once per restore:
+# the run is recorded in dev/sso under the id of the latest sso_dev_reset_id
+# (or "initial-restore" when dev was never reset by the playbook), so a later
+# re-run never deletes sessions created on dev.
+#
+# Kept: identities, credentials, verifiable/recovery addresses, courier
+# messages (they only go to mailpit), Hydra clients, JWKs, remembered
+# consents (hydra_oauth2_flow rows with consent_remember), pairwise subject
+# mappings (hydra_oauth2_obfuscated_authentication_session), trusted JWT
+# bearer issuers and the JTI blacklist. Table names are the Kratos and Hydra
+# v26.2.0 MySQL schemas.
+#
+# Guards: dev only by every name the run uses, a literal list of *_dev
+# databases, and the sso_secret module refuses dev-dump-cleanup outside dev.
+- name: Refuse the dump cleanup outside dev
+  ansible.builtin.assert:
+    that:
+      - sso_environment == 'dev'
+      - sso_dump_mode | bool
+      - project_postfix == '-dev'
+      - secret_name == 'dev/sso'
+      - sso_databases.HYDRA_DSN.database == 'hydra_dev'
+      - sso_databases.KRATOS_DSN.database == 'kratos_dev'
+    fail_msg: "The dump cleanup only runs for dev in dump mode (hydra_dev, kratos_dev). Nothing was deleted."
+    quiet: true
+
+- name: Read which dev resets and cleanups already ran (ids only)
+  sso_secret:
+    op: check
+    secret_id: "{{ secret_name }}"
+    region: "{{ secret_region }}"
+    environment: "{{ sso_environment }}"
+  delegate_to: localhost
+  run_once: true
+  become: false
+  check_mode: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  register: sso_dump_cleanup_state
+
+- name: Decide whether this restore was already cleaned
+  ansible.builtin.set_fact:
+    sso_dump_cleanup_id: "{{ (sso_dump_cleanup_state.rotation_ids['dev-db-reset'] | default([]) | last) | default('initial-restore', true) }}"
+    sso_dump_cleanup_done: >-
+      {{ ((sso_dump_cleanup_state.rotation_ids['dev-db-reset'] | default([]) | last) | default('initial-restore', true))
+         in sso_dump_cleanup_state.rotation_ids['dev-dump-cleanup'] | default([]) }}
+
+- name: Clear the sessions and tokens copied from prod
+  when: not sso_dump_cleanup_done | bool
+  vars:
+    # Children before parents (codes and tokens before their flows, devices
+    # before sessions, OAuth tokens before flows). Literal *_dev names only.
+    sso_dump_cleanup_statements:
+      - {db: kratos_dev, table: identity_login_codes}
+      - {db: kratos_dev, table: identity_registration_codes}
+      - {db: kratos_dev, table: identity_recovery_codes}
+      - {db: kratos_dev, table: identity_recovery_tokens}
+      - {db: kratos_dev, table: identity_verification_codes}
+      - {db: kratos_dev, table: identity_verification_tokens}
+      - {db: kratos_dev, table: selfservice_login_flows}
+      - {db: kratos_dev, table: selfservice_registration_flows}
+      - {db: kratos_dev, table: selfservice_recovery_flows}
+      - {db: kratos_dev, table: selfservice_settings_flows}
+      - {db: kratos_dev, table: selfservice_verification_flows}
+      - {db: kratos_dev, table: selfservice_errors}
+      - {db: kratos_dev, table: continuity_containers}
+      - {db: kratos_dev, table: session_token_exchanges}
+      - {db: kratos_dev, table: session_devices}
+      - {db: kratos_dev, table: sessions}
+      - {db: hydra_dev, table: hydra_oauth2_access}
+      - {db: hydra_dev, table: hydra_oauth2_refresh}
+      - {db: hydra_dev, table: hydra_oauth2_code}
+      - {db: hydra_dev, table: hydra_oauth2_oidc}
+      - {db: hydra_dev, table: hydra_oauth2_pkce}
+      - {db: hydra_dev, table: hydra_oauth2_device_auth_codes}
+      - {db: hydra_dev, table: hydra_oauth2_logout_request}
+      # Remembered consents live in hydra_oauth2_flow: keep those rows.
+      - {db: hydra_dev, table: hydra_oauth2_flow, where: "COALESCE(consent_remember, 0) = 0"}
+      - {db: hydra_dev, table: hydra_oauth2_authentication_session}
+  block:
+    - name: List the tables that exist in hydra_dev and kratos_dev
+      ansible.mysql.mysql_query:
+        query: >-
+          SELECT table_schema AS db, table_name AS name FROM information_schema.tables
+          WHERE table_schema IN ('hydra_dev', 'kratos_dev')
+        login_host: "{{ sso_rds_endpoint }}"
+        login_port: "{{ sso_rds_port }}"
+        login_user: "{{ sso_rds_admin.username }}"
+        login_password: "{{ sso_rds_admin.password }}"
+      register: sso_dump_cleanup_tables
+      changed_when: false
+      check_mode: false
+      no_log: true
+
+    - name: Remember the existing dev tables
+      ansible.builtin.set_fact:
+        sso_dump_cleanup_existing: >-
+          {{ sso_dump_cleanup_tables.query_result[0]
+             | map(attribute='db') | zip(sso_dump_cleanup_tables.query_result[0] | map(attribute='name'))
+             | map('join', '.') | list }}
+
+    - name: Delete copied sessions, flows, codes and tokens (hydra_dev, kratos_dev only)
+      ansible.mysql.mysql_query:
+        query: "DELETE FROM `{{ item.db }}`.`{{ item.table }}`{{ (' WHERE ' ~ item.where) if item.where is defined else '' }}"
+        login_host: "{{ sso_rds_endpoint }}"
+        login_port: "{{ sso_rds_port }}"
+        login_user: "{{ sso_rds_admin.username }}"
+        login_password: "{{ sso_rds_admin.password }}"
+      loop: "{{ sso_dump_cleanup_statements }}"
+      loop_control:
+        label: "{{ item.db }}.{{ item.table }}"
+      when:
+        - item.db in ['hydra_dev', 'kratos_dev']
+        - (item.db ~ '.' ~ item.table) in sso_dump_cleanup_existing
+      # The password is a module argument, not part of the label or query.
+      no_log: true
+
+    - name: Record that this restore was cleaned (a re-run keeps dev's own sessions)
+      sso_secret:
+        op: rotate
+        action: dev-dump-cleanup
+        rotation_id: "{{ sso_dump_cleanup_id }}"
+        secret_id: "{{ secret_name }}"
+        region: "{{ secret_region }}"
+        environment: "{{ sso_environment }}"
+      delegate_to: localhost
+      run_once: true
+      become: false
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+    - name: Report the dump cleanup
+      ansible.builtin.debug:
+        msg: >-
+          Cleared the Kratos sessions, self-service flows and codes and the Hydra
+          tokens and login sessions copied from prod (restore {{ sso_dump_cleanup_id }}).
+          Identities, credentials, clients, JWKs and remembered consents are kept.
