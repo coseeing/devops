@@ -89,10 +89,10 @@
   when: item.user not in sso_db_existing_users
   no_log: true
 
-# Manual pause point for the prod cutover: the owner restores the mysqldump
-# of the old kratos/hydra databases by hand. Deploying on an empty prod
-# database would let the migrations create an empty schema and start a
-# service with no users, so prod stops here until the restore is done.
+# Manual pause point for prod, and for dev filled from a prod dump: the owner
+# restores the mysqldump of the kratos/hydra databases by hand. Deploying on
+# an empty database would let the migrations create an empty schema and start
+# a service with no users, so the run stops here until the restore is done.
 - name: Count tables in the SSO databases
   ansible.mysql.mysql_query:
     query: >-
@@ -109,20 +109,24 @@
   changed_when: false
   check_mode: false
   no_log: true
-  when: sso_environment == 'prod'
+  when: sso_wait_for_dump | bool
 
-- name: Pause point - restore the prod dump before the first prod deploy
+- name: Pause point - restore the prod dump before deploying
   ansible.builtin.assert:
     that:
-      - sso_allow_empty_prod_db | bool or (sso_db_tables.query_result[0] | map(attribute='db') | list | length) == 2
+      - >-
+        (sso_environment == 'prod' and sso_allow_empty_prod_db | bool)
+        or (sso_db_tables.query_result[0] | map(attribute='db') | list | length) == 2
     fail_msg: >-
       Databases and users are ready, but {{ sso_databases.HYDRA_DSN.database }} and/or
       {{ sso_databases.KRATOS_DSN.database }} on {{ sso_rds_endpoint }} have no tables.
-      This is the manual step: restore the mysqldump of the old kratos and hydra
-      databases into them (docs/sso-online-deployment-sop.md section D), then re-run
-      Run Ansible with deploy_type=sso, deploy_site=prod. Nothing was deployed.
+      This is the manual step: restore the mysqldump of prod's kratos and hydra
+      databases into them (docs/sso-online-deployment-sop.md section
+      {{ 'D' if sso_environment == 'prod' else 'C' }}), then re-run Run Ansible with
+      deploy_type=sso, deploy_site={{ sso_environment }}{{ '' if sso_environment == 'prod' else ' and an empty sso_dev_reset_id' }}.
+      Nothing was deployed.
     quiet: true
-  when: sso_environment == 'prod'
+  when: sso_wait_for_dump | bool
 
 - name: Check whether MySQL already accepts the pending rotation password
   ansible.mysql.mysql_query:

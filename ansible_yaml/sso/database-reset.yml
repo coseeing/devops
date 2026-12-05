@@ -1,0 +1,75 @@
+# Explicit, one-shot wipe of dev's databases before restoring a prod dump
+# (Run Ansible input sso_dev_reset_id). Guarded three times so it can never
+# touch prod's hydra/kratos: the preflight, the assert below on every name
+# this run uses, and a literal database list that only matches *_dev. The
+# sso_secret module also refuses to record a dev-db-reset outside dev. The
+# MySQL users and their grants stay; database.yml recreates the empty
+# databases right after this file.
+- name: Refuse a database reset outside dev
+  ansible.builtin.assert:
+    that:
+      - sso_environment == 'dev'
+      - project_postfix == '-dev'
+      - secret_name == 'dev/sso'
+      - docker_compose_dir == '/data/sso-dev'
+      - sso_databases.HYDRA_DSN.database == 'hydra_dev'
+      - sso_databases.KRATOS_DSN.database == 'kratos_dev'
+    fail_msg: "A database reset only runs for dev (hydra_dev, kratos_dev). Nothing was dropped."
+    quiet: true
+
+- name: Record the reset id in dev/sso (the same id never resets twice)
+  sso_secret:
+    op: rotate
+    action: dev-db-reset
+    rotation_id: "{{ sso_dev_reset_id }}"
+    secret_id: "{{ secret_name }}"
+    region: "{{ secret_region }}"
+    environment: "{{ sso_environment }}"
+  delegate_to: localhost
+  run_once: true
+  become: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  register: sso_dev_reset_record
+
+- name: Report a reset id that was already used
+  ansible.builtin.debug:
+    msg: >-
+      Reset id {{ sso_dev_reset_id }} was already used; hydra_dev and kratos_dev
+      are left as they are (a re-run never wipes a restored dump). Use a new id
+      to wipe them again.
+  when: sso_dev_reset_record.already_applied
+
+- name: Wipe hydra_dev and kratos_dev
+  when: not sso_dev_reset_record.already_applied
+  block:
+    - name: Check for an existing dev compose project
+      ansible.builtin.stat:
+        path: /data/sso-dev/docker-compose.yml
+      register: sso_dev_compose_file
+
+    - name: Stop the dev stack so nothing holds a connection to its databases
+      ansible.builtin.command:
+        argv: [docker, compose, stop]
+        chdir: /data/sso-dev
+      when: sso_dev_compose_file.stat.exists
+      changed_when: true
+
+    - name: Drop the dev databases (hydra_dev, kratos_dev only)
+      ansible.mysql.mysql_db:
+        name: "{{ item }}"
+        state: absent
+        login_host: "{{ sso_rds_endpoint }}"
+        login_port: "{{ sso_rds_port }}"
+        login_user: "{{ sso_rds_admin.username }}"
+        login_password: "{{ sso_rds_admin.password }}"
+      # Literal list: never derived from a variable that could name prod's.
+      loop: [hydra_dev, kratos_dev]
+      when: item is match('^(hydra|kratos)_dev$')
+      no_log: true
+
+    - name: Report the wiped dev databases
+      ansible.builtin.debug:
+        msg: >-
+          Dropped hydra_dev and kratos_dev; they are recreated empty next.
+          {{ 'The run stops at the pause point: restore the prod dump now (section C).' if sso_dump_mode | bool else 'The migrations create a fresh schema.' }}

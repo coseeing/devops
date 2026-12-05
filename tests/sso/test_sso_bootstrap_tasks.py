@@ -58,10 +58,105 @@ def test_db_rotation_keeps_the_old_password_until_after_deploy() -> None:
     assert "DISCARD OLD PASSWORD" in yaml.safe_dump(tasks("post-deploy.yml"))
 
 
-def test_prod_pauses_for_the_manual_dump_restore() -> None:
+def test_prod_and_dev_dump_mode_pause_for_the_manual_dump_restore() -> None:
     pause = next(t for t in tasks("database.yml") if t["name"].startswith("Pause point"))
-    assert pause["when"] == "sso_environment == 'prod'"
+    count = next(t for t in tasks("database.yml") if t["name"] == "Count tables in the SSO databases")
+    assert pause["when"] == count["when"] == "sso_wait_for_dump | bool"
     assert "restore the mysqldump" in pause["ansible.builtin.assert"]["fail_msg"]
+    # The empty-database escape hatch stays prod only.
+    assert "sso_environment == 'prod' and sso_allow_empty_prod_db" in pause["ansible.builtin.assert"]["that"][0]
+
+
+def _render(expr: str, **context: object) -> str:
+    import jinja2
+
+    env = jinja2.Environment()
+    env.filters["bool"] = lambda v: v if isinstance(v, bool) else str(v).lower() in ("true", "1", "yes")
+    return env.from_string(expr).render(**context)
+
+
+def test_dump_mode_flags() -> None:
+    play_vars = yaml.safe_load((ROOT / "ansible_yaml/sso-playbook.yml").read_text())[0]["vars"]
+    assert play_vars["sso_dev_from_dump"] is False and play_vars["sso_dev_send_mail"] is False
+
+    def flags(env: str, from_dump: object, send_mail: object = False) -> tuple[str, str, str]:
+        dump = _render(play_vars["sso_dump_mode"], sso_environment=env, sso_dev_from_dump=from_dump)
+        dump_b = dump == "True"
+        wait = _render(play_vars["sso_wait_for_dump"], sso_environment=env, sso_dump_mode=dump_b)
+        sink = _render(play_vars["sso_mail_sink"], sso_dump_mode=dump_b, sso_dev_send_mail=send_mail)
+        return dump, wait, sink
+
+    assert flags("dev", False) == ("False", "False", "False")      # default dev: empty DB
+    assert flags("dev", "true") == ("True", "True", "True")         # dump mode: pause + mailpit
+    assert flags("dev", "true", "true") == ("True", "True", "False")  # explicit mail opt-in
+    assert flags("prod", "true") == ("False", "True", "False")      # prod ignores the dev flags
+
+
+def test_dev_dump_mode_never_generates_encryption_secrets() -> None:
+    bootstrap = next(t for t in tasks("secrets.yml") if t.get("sso_secret", {}).get("op") == "bootstrap")
+    assert bootstrap["sso_secret"]["generate_encryption"] == "{{ not sso_dump_mode | bool }}"
+
+
+def test_preflight_compares_dev_with_prod_and_guards_dump_mode() -> None:
+    preflight = tasks("preflight.yml")
+    check = next(t for t in preflight if "sso_secret" in t)
+    assert check["sso_secret"]["op"] == "check"
+    assert "sso_prod_secret_name if sso_environment == 'dev'" in check["sso_secret"]["compare_secret_id"]
+    dump = next(t for t in preflight if t["name"].startswith("Require dev filled from a prod dump"))
+    assert dump["when"] == "sso_dump_mode | bool"
+    that = dump["ansible.builtin.assert"]["that"]
+    assert "sso_secret_preflight.compare.mismatch | length == 0" in that
+    assert "sso_secret_preflight.missing.encryption | length == 0" in that
+    assert "re-synced" in dump["ansible.builtin.assert"]["fail_msg"]
+    plain = next(t for t in preflight if t["name"].startswith("Stop a dev that holds prod"))
+    assert plain["ansible.builtin.assert"]["that"] == ["not sso_secret_preflight.compare.shared"]
+    assert plain["when"] == ["sso_environment == 'dev'", "not sso_dump_mode | bool"]
+    request = next(t for t in preflight if t["name"].startswith("Validate the dev dump-mode"))
+    that = request["ansible.builtin.assert"]["that"]
+    assert "not (sso_dump_mode | bool and sso_rotate in sso_shared_secret_rotations)" in that
+    assert "sso_environment == 'dev' and project_postfix == '-dev'" in that[1]
+    play_vars = yaml.safe_load((ROOT / "ansible_yaml/sso-playbook.yml").read_text())[0]["vars"]
+    assert set(play_vars["sso_shared_secret_rotations"]) == {
+        "hydra-system", "kratos-cookie", "kratos-cipher", "drop-old-kratos-cookie"}
+
+
+def test_dev_database_reset_is_guarded_and_one_shot() -> None:
+    play = yaml.safe_load((ROOT / "ansible_yaml/sso-playbook.yml").read_text())[0]
+    order = [t.get("ansible.builtin.include_tasks") for t in play["tasks"]]
+    reset_at = order.index("sso/database-reset.yml")
+    assert order.index("sso/secrets.yml") < reset_at < order.index("sso/database.yml")
+    assert play["tasks"][reset_at]["when"] == "sso_dev_reset_id | length > 0"
+    assert play["vars"]["sso_dev_reset_id"] == ""
+
+    reset = tasks("database-reset.yml")
+    names = [t["name"] for t in reset]
+    guard = reset[0]["ansible.builtin.assert"]["that"]
+    assert {"sso_environment == 'dev'", "project_postfix == '-dev'", "secret_name == 'dev/sso'",
+            "sso_databases.HYDRA_DSN.database == 'hydra_dev'",
+            "sso_databases.KRATOS_DSN.database == 'kratos_dev'"} <= set(guard)
+    record = next(t for t in reset if "sso_secret" in t)
+    assert record["sso_secret"]["action"] == "dev-db-reset"
+    assert record["sso_secret"]["rotation_id"] == "{{ sso_dev_reset_id }}"
+    drop = next(t for t in reset if "ansible.mysql.mysql_db" in t)
+    assert names.index(record["name"]) < names.index(drop["name"])
+    assert drop["ansible.mysql.mysql_db"]["state"] == "absent"
+    assert drop["loop"] == ["hydra_dev", "kratos_dev"]
+    assert drop["when"] == "item is match('^(hydra|kratos)_dev$')"
+    assert drop["no_log"] is True
+    wipe = next(t for t in yaml.safe_load((SSO / "database-reset.yml").read_text()) if "block" in t)
+    assert wipe["when"] == "not sso_dev_reset_record.already_applied"
+    # Nothing in the reset file may name prod's databases.
+    text = (SSO / "database-reset.yml").read_text()
+    assert "'hydra'" not in text and "'kratos'" not in text
+
+
+def test_restored_sso_admin_client_gets_devs_secret_in_dump_mode() -> None:
+    align = next(t for t in yaml.safe_load((SSO / "post-deploy.yml").read_text())
+                 if t["name"].startswith("Align the restored sso-admin client"))
+    assert "sso_dump_mode | bool" in align["when"]
+    for task in align["block"]:
+        if "SSO_ADMIN_CLIENT_SECRET" in yaml.safe_dump(task):
+            assert task["no_log"] is True, task["name"]
 
 
 def test_rds_admin_secret_is_read_at_run_time_only() -> None:
@@ -83,6 +178,22 @@ def test_workflow_rotation_inputs_default_to_no_rotation() -> None:
     # Inputs reach the shell through env, never inline expressions.
     assert "${{ github.event.inputs.sso_rotation_id }}" not in run["run"]
     assert 'sso_rotation_id=$SSO_ROTATION_ID' in run["run"]
+
+
+def test_workflow_dev_dump_settings_and_reset_input() -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ansible.yml").read_text())
+    inputs = workflow[True]["workflow_dispatch"]["inputs"]
+    assert inputs["sso_dev_reset_id"]["default"] == ""
+    steps = workflow["jobs"]["deploy"]["steps"]
+    run = next(s for s in steps if s.get("name") == "Run Ansible Playbook")
+    # Dump mode and mail opt-in are repository variables, not per-run inputs.
+    assert run["env"]["SSO_DEV_FROM_DUMP"] == "${{ vars.SSO_DEV_FROM_DUMP }}"
+    assert run["env"]["SSO_DEV_SEND_MAIL"] == "${{ vars.SSO_DEV_SEND_MAIL }}"
+    assert "sso_dev_reset_id=$SSO_DEV_RESET_ID" in run["run"]
+    assert "${{ github.event.inputs.sso_dev_reset_id }}" not in run["run"]
+    assert '-e "sso_dev_from_dump=$( [ "$SSO_DEV_FROM_DUMP" = "true" ]' in run["run"]
+    validate = next(s for s in steps if s.get("name") == "Validate SSO rotation and reset inputs")
+    assert '[ "$DEPLOY_SITE" != "dev" ]' in validate["run"]
 
 
 def test_dsns_are_only_generated_for_users_that_do_not_exist() -> None:

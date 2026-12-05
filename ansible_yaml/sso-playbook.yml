@@ -5,9 +5,9 @@
   vars_files:
     - common/vars.yml
   vars:
-    # Every name the new stack owns ends in -prod or -dev. The old SSO stack
-    # still runs on the same host (network `sso`, routers `*--sso`, project
-    # `sso`), so the new prod must not reuse a bare `sso` name anywhere.
+    # Every name the new stack owns ends in -prod or -dev, never a bare `sso`
+    # (the old SSO stack's network, routers `*--sso` and project name), so the
+    # new stacks cannot collide with an old-style stack on any host.
     sso_suffix: "{{ '-dev' if project_postfix == '-dev' else '-prod' }}"
     sso_compose_project: "sso{{ sso_suffix }}"
     docker_compose_dir: "/data/sso{{ sso_suffix }}"
@@ -55,6 +55,24 @@
         database: "{{ 'kratos_dev' if sso_environment == 'dev' else 'kratos' }}"
     # Only for an intentionally empty prod database; never set by the workflow.
     sso_allow_empty_prod_db: false
+    # dev filled from a prod mysqldump (Run Ansible reads the GitHub variable
+    # SSO_DEV_FROM_DUMP). Ignored for prod, which is always filled from a dump.
+    # Same pause point as prod; dev must hold exactly prod/sso's Hydra/Kratos
+    # encryption secrets; mail goes to a local mail sink (mailpit) unless
+    # sso_dev_send_mail (GitHub variable SSO_DEV_SEND_MAIL) is true.
+    sso_dev_from_dump: false
+    sso_dev_send_mail: false
+    sso_dump_mode: "{{ sso_environment == 'dev' and sso_dev_from_dump | bool }}"
+    sso_wait_for_dump: "{{ sso_environment == 'prod' or sso_dump_mode | bool }}"
+    sso_mail_sink: "{{ sso_dump_mode | bool and not sso_dev_send_mail | bool }}"
+    sso_mailpit_image: axllent/mailpit:v1.29.7
+    sso_prod_secret_name: prod/sso
+    # Rotations that change the shared encryption secrets: done on prod and
+    # then copied into dev/sso, never on dev alone while dev uses prod's data.
+    sso_shared_secret_rotations: [hydra-system, kratos-cookie, kratos-cipher, drop-old-kratos-cookie]
+    # One-shot: DROP and recreate dev's hydra_dev/kratos_dev (Run Ansible input
+    # sso_dev_reset_id). Recorded in dev/sso, so the same id never runs twice.
+    sso_dev_reset_id: ""
     sso_admin_client_id: sso-admin
     sso_admin_audience: https://sso.coseeing.org/admin
     sso_admin_client_definition:
@@ -131,6 +149,10 @@
 
     - name: Create missing SSO secret keys and apply a requested rotation
       ansible.builtin.include_tasks: sso/secrets.yml
+
+    - name: Wipe dev's hydra_dev and kratos_dev (explicit one-shot request)
+      ansible.builtin.include_tasks: sso/database-reset.yml
+      when: sso_dev_reset_id | length > 0
 
     - name: Create missing SSO databases and users on RDS
       ansible.builtin.include_tasks: sso/database.yml
@@ -229,8 +251,9 @@
         msg: >-
           {{ sso_other_routers | join(', ') }} still route {{ deploy_domain }}. This
           stack is deployed with traefik.enable=false on every container, so only
-          the existing stack answers. Cutover: stop that stack, then re-run Run
-          Ansible (docs/sso-online-deployment-sop.md section D).
+          the existing stack answers. The old prod runs on another host, so find
+          out what these containers are, stop them if they should not serve this
+          host, then re-run Run Ansible (docs/sso-online-deployment-sop.md section A.5).
       when: not sso_traefik_live | bool
 
     - name: Read SSO secret from AWS Secrets Manager
@@ -350,6 +373,10 @@
               depends_on:
                 kratos-migrate:
                   condition: service_completed_successfully
+          {% if sso_mail_sink | bool %}
+                mailpit:
+                  condition: service_started
+          {% endif %}
               environment: &kratos-env
                 DSN: ${KRATOS_DSN}
                 LOG_LEVEL: ${LOG_LEVEL}
@@ -361,7 +388,13 @@
           {% endfor %}
                 SELFSERVICE_METHODS_OIDC_CONFIG_PROVIDERS_0_CLIENT_ID: ${KRATOS_GOOGLE_CLIENT_ID}
                 SELFSERVICE_METHODS_OIDC_CONFIG_PROVIDERS_0_CLIENT_SECRET: ${KRATOS_GOOGLE_CLIENT_SECRET}
+          {% if sso_mail_sink | bool %}
+                # dev filled from a prod dump: every mail goes to mailpit,
+                # never to the real users in the dump.
+                COURIER_SMTP_CONNECTION_URI: smtp://sso-mailpit{{ sso_suffix }}:1025/?disable_starttls=true
+          {% else %}
                 COURIER_SMTP_CONNECTION_URI: smtp://${KRATOS_GMAIL_ADDRESS}:${KRATOS_GMAIL_APP_PASSWORD}@smtp.gmail.com:587/?starttls=true
+          {% endif %}
                 COURIER_SMTP_FROM_ADDRESS: ${KRATOS_GMAIL_ADDRESS}
                 COURIER_SMTP_FROM_NAME: SSO
                 COOKIES_DOMAIN: ${SSO_PUBLIC_HOST}
@@ -384,7 +417,7 @@
                 OAUTH2_PROVIDER_URL: http://sso-hydra-admin{{ sso_suffix }}:4445
                 SERVE_ADMIN_BASE_URL: http://sso-kratos-admin{{ sso_suffix }}:4434/
               # Public API only (admin bound to loopback by bind-public-only.yml);
-              # the only courier, so mail is sent once.
+              # the only courier, so mail is sent once (to mailpit in dev dump mode).
               command: ["serve", "-c", "/etc/config/kratos/kratos.yml", "-c", "/etc/config/kratos/bind-public-only.yml", "--watch-courier"]
               networks:
                 - sso{{ sso_suffix }}
@@ -393,6 +426,24 @@
               mem_limit: 256M
               restart: unless-stopped
 
+          {% if sso_mail_sink | bool %}
+            # Mail sink for dev filled from a prod dump: accepts every message
+            # and delivers none. Internal network only, no Traefik, no host
+            # port; read it with the API from the sso-dev network (SOP C).
+            mailpit:
+              container_name: sso-mailpit{{ sso_suffix }}
+              image: {{ sso_mailpit_image }}
+              environment:
+                MP_MAX_MESSAGES: "1000"
+                MP_SMTP_AUTH_ACCEPT_ANY: "true"
+                MP_SMTP_AUTH_ALLOW_INSECURE: "true"
+              networks:
+                - sso{{ sso_suffix }}
+              labels: ["traefik.enable=false"]
+              mem_limit: 64M
+              restart: unless-stopped
+
+          {% endif %}
             kratos-admin:
               container_name: sso-kratos-admin{{ sso_suffix }}
               image: {{ ecr_location }}/sso-kratos:{{ deploy_tag }}

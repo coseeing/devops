@@ -11,12 +11,34 @@
       characters, unique per rotation, for example {{ sso_environment }}-hydra-system-2026-12-05).
     quiet: true
 
+- name: Validate the dev dump-mode and dev database reset requests
+  ansible.builtin.assert:
+    that:
+      # Shared secrets change on prod first and are then copied into dev/sso.
+      - not (sso_dump_mode | bool and sso_rotate in sso_shared_secret_rotations)
+      # A reset is dev only, by every name the run uses, and needs RDS access.
+      - >-
+        sso_dev_reset_id == '' or (
+        sso_environment == 'dev' and project_postfix == '-dev'
+        and secret_name == 'dev/sso' and sso_manage_databases | bool
+        and sso_dev_reset_id is match('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'))
+    fail_msg: >-
+      dev filled from a prod dump uses prod's Hydra/Kratos encryption secrets, so
+      {{ sso_rotate }} is not allowed on dev: rotate prod, then copy the new values
+      (and their _OLD lists) from {{ sso_prod_secret_name }} into {{ secret_name }}.
+      sso_dev_reset_id only applies to deploy_site=dev with RDS management on, and
+      must be letters, digits, '.', '_', '-' (up to 64 characters, unique per reset,
+      for example dev-db-reset-2026-12-06).
+    quiet: true
+
 - name: Read SSO secret key names (read only)
   sso_secret:
     op: check
     secret_id: "{{ secret_name }}"
     region: "{{ secret_region }}"
     environment: "{{ sso_environment }}"
+    # dev is compared with prod/sso (names and booleans only, never values).
+    compare_secret_id: "{{ sso_prod_secret_name if sso_environment == 'dev' else '' }}"
   delegate_to: localhost
   run_once: true
   become: false
@@ -41,3 +63,43 @@
       KRATOS_CIPHER_SECRET, then re-run. See docs/sso-online-deployment-sop.md section D step 1.
     quiet: true
   when: sso_environment == 'prod'
+
+- name: Require dev filled from a prod dump to use exactly prod's encryption secrets
+  ansible.builtin.assert:
+    that:
+      - sso_secret_preflight.missing.encryption | length == 0
+      - sso_secret_preflight.missing.invalid | select('match', '^(HYDRA|KRATOS)_') | list | length == 0
+      - sso_secret_preflight.compare.reference_exists
+      - sso_secret_preflight.compare.mismatch | length == 0
+    fail_msg: >-
+      dev is filled from a prod dump (SSO_DEV_FROM_DUMP=true), so it never
+      generates Hydra/Kratos encryption secrets: Hydra could not decrypt prod's
+      JWKs and Kratos could not decrypt prod's OIDC tokens. Different from or
+      missing compared with {{ sso_prod_secret_name }}:
+      {{ sso_secret_preflight.compare.mismatch | join(', ') or 'none' }}.
+      Invalid: {{ sso_secret_preflight.missing.invalid | join(', ') or 'none' }}.
+      {{ '' if sso_secret_preflight.compare.reference_exists else sso_prod_secret_name ~ ' does not exist yet: create it first (section D step 1).' }}
+      Copy HYDRA_SYSTEM_SECRET, KRATOS_COOKIE_SECRET, KRATOS_CIPHER_SECRET and
+      any HYDRA_SYSTEM_SECRET_OLD, KRATOS_COOKIE_SECRET_OLD, KRATOS_CIPHER_SECRET_OLD
+      from {{ sso_prod_secret_name }} into {{ secret_name }} ({{ secret_region }})
+      exactly, and delete _OLD keys that prod does not have. After every prod
+      rotation dev must be re-synced the same way. Nothing was changed. See
+      docs/sso-online-deployment-sop.md section C.
+    quiet: true
+  when: sso_dump_mode | bool
+
+- name: Stop a dev that holds prod's encryption secrets without dump mode
+  ansible.builtin.assert:
+    that:
+      - not sso_secret_preflight.compare.shared
+    fail_msg: >-
+      {{ secret_name }} holds values of prod's Hydra/Kratos encryption secrets,
+      which means dev is filled from a prod dump (real users), but
+      SSO_DEV_FROM_DUMP is not true. Without dump mode dev would send real mail
+      through Gmail. Set the GitHub variable SSO_DEV_FROM_DUMP=true and re-run,
+      or, to go back to an empty dev, reset dev's databases and give dev its own
+      secrets (docs/sso-online-deployment-sop.md section C.6). Nothing was changed.
+    quiet: true
+  when:
+    - sso_environment == 'dev'
+    - not sso_dump_mode | bool

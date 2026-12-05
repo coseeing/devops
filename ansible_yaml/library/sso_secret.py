@@ -15,6 +15,9 @@ description:
   - C(rotate) applies one rotation action, recorded under a rotation id so the
     same id is never applied twice.
   - C(promote) moves pending _NEXT values into place after a rotation.
+  - With I(compare_secret_id), C(check) also reads that secret and reports
+    which Hydra/Kratos encryption keys differ from it (names and booleans
+    only), so dev filled from a prod dump can be checked against prod/sso.
   - Returned data never contains secret values unless I(return_db_accounts)
     is set; callers must then use no_log.
 options:
@@ -28,11 +31,14 @@ options:
   action: {type: str, default: ""}
   rotation_id: {type: str, default: ""}
   return_db_accounts: {type: bool, default: false}
+  compare_secret_id: {type: str, default: ""}
+  generate_encryption: {type: bool, default: true}
 """
 
 from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils.sso_secrets import (
     SecretPlanError,
+    compare_encryption,
     db_accounts,
     missing_keys,
     plan_bootstrap,
@@ -78,6 +84,7 @@ def run(params, client, check_mode):
         desired, added = plan_bootstrap(
             current, params["environment"], params.get("databases") or {},
             params.get("db_host") or "", params.get("db_port") or 3306,
+            generate_encryption=params.get("generate_encryption", True) is not False,
         )
         result["added_keys"] = added
     elif op in ("rotate", "promote"):
@@ -85,7 +92,8 @@ def run(params, client, check_mode):
             raise SecretPlanError(secret_id + " does not exist")
         if op == "rotate":
             desired, result["already_applied"] = plan_rotation(
-                current, params["action"], params["rotation_id"])
+                current, params["action"], params["rotation_id"],
+                environment=params["environment"])
         else:
             desired = plan_promote(current, params["action"])
 
@@ -97,6 +105,10 @@ def run(params, client, check_mode):
     final = desired or {}
     result["missing"] = missing_keys(final)
     result["pending"] = sorted(key for key in final if key.endswith("_NEXT"))
+    if params.get("compare_secret_id"):
+        result["compare"] = compare_encryption(
+            final if current is not None else None,
+            read_secret(client, params["compare_secret_id"]))
     if params.get("return_db_accounts"):
         result["db_accounts"] = db_accounts(final)
     return result
@@ -116,6 +128,8 @@ def main():
             action=dict(type="str", default=""),
             rotation_id=dict(type="str", default=""),
             return_db_accounts=dict(type="bool", default=False),
+            compare_secret_id=dict(type="str", default=""),
+            generate_encryption=dict(type="bool", default=True),
         ),
         supports_check_mode=True,
     )
