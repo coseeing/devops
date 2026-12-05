@@ -49,6 +49,8 @@ jobs:
   deploy:
     environment: a11y-village-production
     runs-on: ubuntu-latest
+    # A normal deploy takes a few minutes; never hold the runner for 6 hours.
+    timeout-minutes: 45
     permissions:
       id-token: write
       contents: read
@@ -153,6 +155,10 @@ jobs:
       - name: Run Ansible Playbook
         env:
           ANSIBLE_HOST_KEY_CHECKING: "False"
+          # Ansible's default SSH args plus keepalives: a long, silent task
+          # (docker compose up) otherwise loses its connection to an idle
+          # NAT timeout and the run only notices 2 hours later.
+          ANSIBLE_SSH_ARGS: "-C -o ControlMaster=auto -o ControlPersist=60s -o ServerAliveInterval=30 -o ServerAliveCountMax=6"
           SSO_ROTATE: ${{ github.event.inputs.sso_rotate }}
           SSO_ROTATION_ID: ${{ github.event.inputs.sso_rotation_id }}
         run: |

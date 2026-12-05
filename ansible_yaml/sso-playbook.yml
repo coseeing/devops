@@ -32,6 +32,13 @@
     # other running container routes the same Host, so both never answer.
     sso_traefik_live: true
     sso_curl_image: curlimages/curl:8.7.1
+    # docker compose up (common/post-common.yml) must end instead of hanging:
+    # wait until every service runs, give up after these many seconds, and on
+    # failure print container state and redacted logs of the failed services.
+    compose_wait: true
+    compose_wait_timeout: 300
+    compose_up_timeout: 900
+    compose_failure_diagnostics: true
     # coseeing-main RDS (MySQL 8.4). The admin login is the RDS-managed secret:
     # RDS rotates it, so it is read on every run and never copied elsewhere.
     # Set sso_rds_admin_secret to '' to skip database management entirely.
@@ -231,6 +238,11 @@
         secret_data: "{{ lookup('amazon.aws.aws_secret', secret_name, region=secret_region) | from_json }}"
       no_log: true
 
+    - name: Remember SSO secret values to mask in compose diagnostics
+      ansible.builtin.set_fact:
+        compose_log_redact: "{{ secret_data.values() | list | flatten | select('string') | list }}"
+      no_log: true
+
     - name: Write SSO environment file
       copy:
         dest: "{{ docker_compose_dir }}/.env"
@@ -241,8 +253,8 @@
           LOG_LEVEL=info
           IMAGE_TAG={{ deploy_tag }}
           POSTFIX={{ sso_suffix }}
-          HYDRA_DSN={{ secret_data.HYDRA_DSN }}
-          KRATOS_DSN={{ secret_data.KRATOS_DSN }}
+          HYDRA_DSN={{ secret_data.HYDRA_DSN | sso_dsn_strict_sql_mode }}
+          KRATOS_DSN={{ secret_data.KRATOS_DSN | sso_dsn_strict_sql_mode }}
           {% for key in ['HYDRA_SYSTEM_SECRET', 'KRATOS_COOKIE_SECRET', 'KRATOS_CIPHER_SECRET'] %}
           {% for value in secret_data | sso_secret_values(key) %}
           {{ key }}_{{ loop.index0 }}={{ value }}
@@ -271,7 +283,9 @@
               command: ["migrate", "sql", "up", "-e", "--yes"]
               networks:
                 - sso{{ sso_suffix }}
-              restart: on-failure
+              # Never retry: with a restart policy a failed migration loops
+              # forever and `docker compose up` waits on it forever.
+              restart: "no"
 
             hydra:
               container_name: sso-hydra{{ sso_suffix }}
@@ -326,7 +340,9 @@
               command: ["-c", "/etc/config/kratos/kratos.yml", "migrate", "sql", "up", "-e", "--yes"]
               networks:
                 - sso{{ sso_suffix }}
-              restart: on-failure
+              # Never retry: with a restart policy a failed migration loops
+              # forever and `docker compose up` waits on it forever.
+              restart: "no"
 
             kratos:
               container_name: sso-kratos{{ sso_suffix }}

@@ -71,11 +71,80 @@
     force_absent: true
   when: image_info.images | length > 0
 
-- name: Run
-  docker_compose_v2:
-    project_src: "{{ docker_compose_dir }}"
-    state: present
-  register: compose_result
+# Playbooks opt in to a bounded start (compose_wait, compose_wait_timeout,
+# compose_up_timeout) and to diagnostics on failure
+# (compose_failure_diagnostics, compose_log_redact). The defaults keep the
+# old behaviour for the other playbooks.
+- name: Start the compose project
+  block:
+    - name: Run
+      docker_compose_v2:
+        project_src: "{{ docker_compose_dir }}"
+        state: present
+        wait: "{{ compose_wait | default(false) | bool }}"
+        wait_timeout: "{{ compose_wait_timeout | default(600) | int }}"
+      # Hard limit for the whole task (image pulls, one-shot containers,
+      # wait). 0 means no limit.
+      timeout: "{{ compose_up_timeout | default(0) | int }}"
+      register: compose_result
+
+  rescue:
+    - name: Show compose container state and logs of failed services
+      when: compose_failure_diagnostics | default(false) | bool
+      block:
+        - name: List compose containers after the failed start
+          ansible.builtin.command:
+            argv:
+              - docker
+              - compose
+              - ps
+              - --all
+              - --format
+              - "{% raw %}table {{.Service}}\t{{.State}}\t{{.Status}}\t{{.Image}}{% endraw %}"
+            chdir: "{{ docker_compose_dir }}"
+          register: compose_failed_ps
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        # Containers that never started ("created") have no logs; running
+        # ones are only shown when their health check fails. Never reads .env.
+        - name: Read the last 100 log lines of each failed service
+          ansible.builtin.shell:
+            cmd: |
+              set -o pipefail
+              docker compose ps --all --format '{% raw %}{{.Service}} {{.State}} {{.Health}}{% endraw %}' |
+                awk '$2 != "created" && ($2 != "running" || $3 == "unhealthy") { print $1 }' | sort -u |
+                while read -r service; do
+                  # Ory prints the real error above a Go stack trace that is
+                  # longer than 100 lines, so show the error lines first.
+                  echo "===== ${service}: error lines ====="
+                  docker compose logs --no-color --no-log-prefix "${service}" 2>&1 |
+                    grep -E -A 3 '^-+ ERROR -+$|level=(error|fatal)|^Error |^panic:' | tail -n 40 || true
+                  echo "===== ${service}: docker compose logs --tail 100 ====="
+                  docker compose logs --no-color --no-log-prefix --tail 100 "${service}" 2>&1
+                done
+            chdir: "{{ docker_compose_dir }}"
+            executable: /bin/bash
+          register: compose_failed_logs
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Show compose containers (secrets masked)
+          ansible.builtin.debug:
+            msg: "{{ (compose_failed_ps.stdout | default('') | redact_secrets(compose_log_redact | default([]))).split('\n') }}"
+
+        - name: Show logs of the failed services (secrets masked)
+          ansible.builtin.debug:
+            msg: "{{ (compose_failed_logs.stdout | default('') | redact_secrets(compose_log_redact | default([]))).split('\n') }}"
+
+    - name: Stop after the failed compose start
+      ansible.builtin.fail:
+        msg: >-
+          docker compose up in {{ docker_compose_dir }} failed or did not finish in time:
+          {{ ansible_failed_result.msg | default('') | redact_secrets(compose_log_redact | default([])) }}
+          The container list and the logs of the failed services are printed above.
 
 - name: Show compose_result Detail info
   debug:
