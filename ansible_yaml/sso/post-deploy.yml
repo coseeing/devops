@@ -1,0 +1,132 @@
+# After `docker compose up`: wait for the services, create the sso-admin
+# Hydra client if it is missing, finish two-phase rotations, and check
+# health from inside the environment's Docker network (works before DNS).
+- name: Wait for the Hydra admin API
+  ansible.builtin.command:
+    argv: [docker, run, --rm, --network, "{{ sso_network }}", "{{ sso_curl_image }}",
+           --fail, --silent, --show-error, "{{ sso_hydra_admin_url }}/health/ready"]
+  register: sso_hydra_admin_ready
+  until: sso_hydra_admin_ready.rc == 0
+  retries: 24
+  delay: 5
+  changed_when: false
+
+- name: Look up the sso-admin Hydra client
+  ansible.builtin.command:
+    argv: [docker, run, --rm, --network, "{{ sso_network }}", "{{ sso_curl_image }}",
+           --silent, --show-error, --output, /dev/null, --write-out, "%{http_code}",
+           "{{ sso_hydra_admin_url }}/admin/clients/{{ sso_admin_client_id }}"]
+  register: sso_admin_client_lookup
+  changed_when: false
+  failed_when: sso_admin_client_lookup.stdout not in ['200', '404']
+
+- name: Create the sso-admin Hydra client if missing (secret from the SSO secret)
+  ansible.builtin.command:
+    argv: [docker, run, --rm, -i, --network, "{{ sso_network }}", "{{ sso_curl_image }}",
+           --fail, --silent, --show-error, --output, /dev/null,
+           -X, POST, -H, "Content-Type: application/json", --data-binary, "@-",
+           "{{ sso_hydra_admin_url }}/admin/clients"]
+    stdin: "{{ sso_admin_client_definition | combine({'client_secret': secret_data.SSO_ADMIN_CLIENT_SECRET}) | to_json }}"
+  when: sso_admin_client_lookup.stdout == '404'
+  changed_when: true
+  no_log: true
+
+- name: Rotate the sso-admin client secret
+  when:
+    - sso_rotate == 'sso-admin-client'
+    - secret_data.SSO_ADMIN_CLIENT_SECRET_NEXT | default('') | length > 0
+  block:
+    - name: Check whether Hydra already accepts the new sso-admin secret
+      ansible.builtin.command:
+        argv: "{{ sso_admin_token_check_argv }}"
+        stdin: 'user = "{{ sso_admin_client_id }}:{{ secret_data.SSO_ADMIN_CLIENT_SECRET_NEXT }}"'
+      register: sso_admin_next_token
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Read the sso-admin client definition
+      ansible.builtin.command:
+        argv: [docker, run, --rm, --network, "{{ sso_network }}", "{{ sso_curl_image }}",
+               --fail, --silent, --show-error,
+               "{{ sso_hydra_admin_url }}/admin/clients/{{ sso_admin_client_id }}"]
+      register: sso_admin_client_current
+      changed_when: false
+      when: sso_admin_next_token.stdout != '200'
+
+    - name: Set the new sso-admin client secret in Hydra
+      ansible.builtin.command:
+        argv: [docker, run, --rm, -i, --network, "{{ sso_network }}", "{{ sso_curl_image }}",
+               --fail, --silent, --show-error, --output, /dev/null,
+               -X, PUT, -H, "Content-Type: application/json", --data-binary, "@-",
+               "{{ sso_hydra_admin_url }}/admin/clients/{{ sso_admin_client_id }}"]
+        stdin: "{{ sso_admin_client_current.stdout | from_json | combine({'client_secret': secret_data.SSO_ADMIN_CLIENT_SECRET_NEXT}) | to_json }}"
+      when: sso_admin_next_token.stdout != '200'
+      changed_when: true
+      no_log: true
+
+    - name: Verify Hydra issues a token with the new sso-admin secret
+      ansible.builtin.command:
+        argv: "{{ sso_admin_token_check_argv }}"
+        stdin: 'user = "{{ sso_admin_client_id }}:{{ secret_data.SSO_ADMIN_CLIENT_SECRET_NEXT }}"'
+      register: sso_admin_new_token
+      changed_when: false
+      failed_when: sso_admin_new_token.stdout != '200'
+      no_log: true
+
+    - name: Make the new sso-admin secret current in the SSO secret
+      sso_secret:
+        op: promote
+        action: sso-admin-client
+        secret_id: "{{ secret_name }}"
+        region: "{{ secret_region }}"
+        environment: "{{ sso_environment }}"
+      delegate_to: localhost
+      run_once: true
+      become: false
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+- name: Check Kratos readiness
+  ansible.builtin.command:
+    argv: [docker, run, --rm, --network, "{{ sso_network }}", "{{ sso_curl_image }}",
+           --fail, --silent, --show-error, "http://sso-kratos{{ project_postfix }}:4433/health/ready"]
+  register: sso_kratos_ready
+  until: sso_kratos_ready.rc == 0
+  retries: 24
+  delay: 5
+  changed_when: false
+
+- name: Read Hydra OpenID discovery
+  ansible.builtin.command:
+    argv: [docker, run, --rm, --network, "{{ sso_network }}", "{{ sso_curl_image }}",
+           --fail, --silent, --show-error,
+           "http://sso-hydra{{ project_postfix }}:4444/.well-known/openid-configuration"]
+  register: sso_hydra_discovery
+  until: sso_hydra_discovery.rc == 0
+  retries: 24
+  delay: 5
+  changed_when: false
+
+- name: Require the Hydra issuer to match this environment
+  ansible.builtin.assert:
+    that:
+      - (sso_hydra_discovery.stdout | from_json).issuer | regex_replace('/$', '') == 'https://' + deploy_domain
+    fail_msg: "Hydra issuer is {{ (sso_hydra_discovery.stdout | from_json).issuer }}, expected https://{{ deploy_domain }}"
+    quiet: true
+
+# Only after the services run on the new DSNs: drop the old MySQL password.
+- name: Discard the old MySQL passwords after a db-passwords rotation
+  ansible.mysql.mysql_query:
+    query: "ALTER USER %(user)s@'%%' DISCARD OLD PASSWORD"
+    named_args:
+      user: "{{ item }}"
+    login_host: "{{ sso_rds_endpoint }}"
+    login_port: "{{ sso_rds_port }}"
+    login_user: "{{ sso_rds_admin.username }}"
+    login_password: "{{ sso_rds_admin.password }}"
+  loop: "{{ sso_db_state.db_accounts | map(attribute='user') | list }}"
+  when: sso_rotate == 'db-passwords'
+  # Idempotent: a no-op when the user has no secondary password left.
+  changed_when: false
+  no_log: true

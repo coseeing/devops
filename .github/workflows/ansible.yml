@@ -25,6 +25,25 @@ on:
           - coseeing-web
           - coseeing-server
           - sso
+      sso_rotate:
+        description: "sso only: rotate one secret (opt-in, see docs/sso-online-deployment-sop.md section F)"
+        required: false
+        type: choice
+        default: none
+        options:
+          - none
+          - hydra-system
+          - kratos-cookie
+          - kratos-cipher
+          - oathkeeper
+          - db-passwords
+          - sso-admin-client
+          - drop-old-kratos-cookie
+      sso_rotation_id:
+        description: "sso only: unique id for this rotation, e.g. prod-hydra-system-2026-12-05 (same id never rotates twice)"
+        required: false
+        type: string
+        default: ""
 
 jobs:
   deploy:
@@ -62,7 +81,7 @@ jobs:
           which python
           pip install --upgrade pip
           pip install ansible boto3 botocore
-          ansible-galaxy collection install community.docker community.aws --upgrade
+          ansible-galaxy collection install community.docker community.aws amazon.aws ansible.mysql --upgrade
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -117,9 +136,27 @@ jobs:
           echo "deploy_domain=$DOMAIN" >> $GITHUB_OUTPUT
           echo "Using deploy_domain: $DOMAIN"
 
+      - name: Validate SSO rotation inputs
+        env:
+          DEPLOY_TYPE: ${{ github.event.inputs.deploy_type }}
+          SSO_ROTATE: ${{ github.event.inputs.sso_rotate }}
+          SSO_ROTATION_ID: ${{ github.event.inputs.sso_rotation_id }}
+        run: |
+          SSO_ROTATE="${SSO_ROTATE:-none}"
+          if [ "$SSO_ROTATE" != "none" ] && [ "$DEPLOY_TYPE" != "sso" ]; then
+            echo "Error: sso_rotate only applies to deploy_type=sso"
+            exit 1
+          fi
+          if [ "$SSO_ROTATE" != "none" ] && ! printf '%s' "$SSO_ROTATION_ID" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'; then
+            echo "Error: sso_rotation_id is required for a rotation (letters, digits, . _ -, up to 64 characters)"
+            exit 1
+          fi
+
       - name: Run Ansible Playbook
         env:
           ANSIBLE_HOST_KEY_CHECKING: "False"
+          SSO_ROTATE: ${{ github.event.inputs.sso_rotate }}
+          SSO_ROTATION_ID: ${{ github.event.inputs.sso_rotation_id }}
         run: |
           source venv/bin/activate
 
@@ -142,4 +179,6 @@ jobs:
             -e "server_ip=${{ steps.get_ip.outputs.IP }}" \
             -e "deploy_domain=$DOMAIN" \
             -e "project_postfix=$POSTFIX" \
+            -e "sso_rotate=${SSO_ROTATE:-none}" \
+            -e "sso_rotation_id=$SSO_ROTATION_ID" \
             ansible_yaml/${{ github.event.inputs.deploy_type }}-playbook.yml

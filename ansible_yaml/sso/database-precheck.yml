@@ -1,0 +1,37 @@
+# Runs before the secret bootstrap. A DSN (and with it a password) is only
+# generated for a MySQL user that does not exist yet: if the user exists, its
+# password is unknown here, so the DSN has to be entered by hand.
+- name: Read the RDS admin credentials (RDS-managed secret, read on every run, never stored)
+  ansible.builtin.set_fact:
+    sso_rds_admin: "{{ lookup('amazon.aws.aws_secret', sso_rds_admin_secret, region=secret_region) | from_json }}"
+  no_log: true
+
+- name: Install PyMySQL for the MySQL modules
+  ansible.builtin.apt:
+    name: python3-pymysql
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: List SSO MySQL users that already exist (before generating DSNs)
+  ansible.mysql.mysql_query:
+    query: "SELECT user FROM mysql.user WHERE host = %(host)s AND user IN (%(hydra)s, %(kratos)s)"
+    named_args:
+      host: "%"
+      hydra: "{{ sso_databases.HYDRA_DSN.user }}"
+      kratos: "{{ sso_databases.KRATOS_DSN.user }}"
+    login_host: "{{ sso_rds_endpoint }}"
+    login_port: "{{ sso_rds_port }}"
+    login_user: "{{ sso_rds_admin.username }}"
+    login_password: "{{ sso_rds_admin.password }}"
+  register: sso_db_precheck_query
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Only generate DSNs for MySQL users that do not exist yet
+  ansible.builtin.set_fact:
+    sso_databases_to_generate: >-
+      {{ sso_databases | dict2items
+         | rejectattr('value.user', 'in', sso_db_precheck_query.query_result[0] | map(attribute='user') | list)
+         | items2dict }}

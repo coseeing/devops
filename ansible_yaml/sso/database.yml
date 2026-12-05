@@ -1,0 +1,176 @@
+# Creates the environment's databases and MySQL users on RDS if they are
+# missing. Runs on the SSO host, which already reaches RDS on 3306. Existing
+# databases and users are never altered (update_password: on_create), except
+# by an explicit db-passwords rotation.
+- name: Read SSO database accounts from the SSO secret
+  sso_secret:
+    op: check
+    secret_id: "{{ secret_name }}"
+    region: "{{ secret_region }}"
+    environment: "{{ sso_environment }}"
+    return_db_accounts: true
+  delegate_to: localhost
+  run_once: true
+  become: false
+  check_mode: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  register: sso_db_state
+  no_log: true
+
+- name: Create SSO databases if missing
+  ansible.mysql.mysql_db:
+    name: "{{ item.database }}"
+    encoding: utf8mb4
+    collation: utf8mb4_0900_ai_ci
+    state: present
+    login_host: "{{ sso_rds_endpoint }}"
+    login_port: "{{ sso_rds_port }}"
+    login_user: "{{ sso_rds_admin.username }}"
+    login_password: "{{ sso_rds_admin.password }}"
+  loop: "{{ sso_db_state.db_accounts }}"
+  loop_control:
+    label: "{{ item.database }}"
+  no_log: true
+
+- name: List the SSO MySQL users that already exist
+  ansible.mysql.mysql_query:
+    query: "SELECT user FROM mysql.user WHERE host = %(host)s"
+    named_args:
+      host: "%"
+    login_host: "{{ sso_rds_endpoint }}"
+    login_port: "{{ sso_rds_port }}"
+    login_user: "{{ sso_rds_admin.username }}"
+    login_password: "{{ sso_rds_admin.password }}"
+  register: sso_db_users_query
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Remember existing SSO MySQL users
+  ansible.builtin.set_fact:
+    sso_db_existing_users: >-
+      {{ sso_db_users_query.query_result[0] | map(attribute='user')
+         | select('in', sso_db_state.db_accounts | map(attribute='user') | list) | list }}
+
+- name: Stop if a new DSN password was generated for a user that already exists
+  ansible.builtin.assert:
+    that:
+      - item.user not in sso_db_existing_users or item.dsn_key not in sso_secret_bootstrap.added_keys
+    fail_msg: >-
+      MySQL user {{ item.user }} already exists, but {{ item.dsn_key }} was just
+      generated, so its password is unknown to this playbook. The user is left
+      untouched. Put the user's real DSN into {{ secret_name }} (or drop the
+      unused user by hand) and re-run.
+    quiet: true
+  loop: "{{ sso_db_state.db_accounts }}"
+  loop_control:
+    label: "{{ item.user }}"
+  no_log: true
+
+- name: Create SSO MySQL users if missing (password from the DSN, never changed later)
+  ansible.mysql.mysql_user:
+    name: "{{ item.user }}"
+    host: "%"
+    # MySQL 8.4 does not load mysql_native_password by default; let the
+    # server hash the password with its default plugin.
+    plugin: caching_sha2_password
+    plugin_auth_string: "{{ item.password }}"
+    update_password: on_create
+    priv: "{{ item.database }}.*:ALL"
+    state: present
+    login_host: "{{ sso_rds_endpoint }}"
+    login_port: "{{ sso_rds_port }}"
+    login_user: "{{ sso_rds_admin.username }}"
+    login_password: "{{ sso_rds_admin.password }}"
+  loop: "{{ sso_db_state.db_accounts }}"
+  loop_control:
+    label: "{{ item.user }}"
+  when: item.user not in sso_db_existing_users
+  no_log: true
+
+# Manual pause point for the prod cutover: the owner restores the mysqldump
+# of the old kratos/hydra databases by hand. Deploying on an empty prod
+# database would let the migrations create an empty schema and start a
+# service with no users, so prod stops here until the restore is done.
+- name: Count tables in the SSO databases
+  ansible.mysql.mysql_query:
+    query: >-
+      SELECT table_schema AS db, COUNT(*) AS tables FROM information_schema.tables
+      WHERE table_schema IN (%(hydra)s, %(kratos)s) GROUP BY table_schema
+    named_args:
+      hydra: "{{ sso_databases.HYDRA_DSN.database }}"
+      kratos: "{{ sso_databases.KRATOS_DSN.database }}"
+    login_host: "{{ sso_rds_endpoint }}"
+    login_port: "{{ sso_rds_port }}"
+    login_user: "{{ sso_rds_admin.username }}"
+    login_password: "{{ sso_rds_admin.password }}"
+  register: sso_db_tables
+  changed_when: false
+  check_mode: false
+  no_log: true
+  when: sso_environment == 'prod'
+
+- name: Pause point - restore the prod dump before the first prod deploy
+  ansible.builtin.assert:
+    that:
+      - sso_allow_empty_prod_db | bool or (sso_db_tables.query_result[0] | map(attribute='db') | list | length) == 2
+    fail_msg: >-
+      Databases and users are ready, but {{ sso_databases.HYDRA_DSN.database }} and/or
+      {{ sso_databases.KRATOS_DSN.database }} on {{ sso_rds_endpoint }} have no tables.
+      This is the manual step: restore the mysqldump of the old kratos and hydra
+      databases into them (docs/sso-online-deployment-sop.md section D), then re-run
+      Run Ansible with deploy_type=sso, deploy_site=prod. Nothing was deployed.
+    quiet: true
+  when: sso_environment == 'prod'
+
+- name: Check whether MySQL already accepts the pending rotation password
+  ansible.mysql.mysql_query:
+    query: SELECT 1
+    login_host: "{{ sso_rds_endpoint }}"
+    login_port: "{{ sso_rds_port }}"
+    login_user: "{{ item.user }}"
+    login_password: "{{ item.next_password }}"
+  loop: "{{ sso_db_state.db_accounts | selectattr('next_password') | list }}"
+  loop_control:
+    label: "{{ item.user }}"
+  register: sso_db_next_login
+  failed_when: false
+  changed_when: false
+  check_mode: false
+  no_log: true
+  when: sso_rotate == 'db-passwords'
+
+# RETAIN CURRENT PASSWORD keeps the old password valid as a secondary one, so
+# the running containers keep working until they restart with the new DSN.
+- name: Add the new password while keeping the current one (MySQL dual password)
+  ansible.mysql.mysql_query:
+    query: "ALTER USER %(user)s@'%%' IDENTIFIED BY %(password)s RETAIN CURRENT PASSWORD"
+    named_args:
+      user: "{{ item.item.user }}"
+      password: "{{ item.item.next_password }}"
+    login_host: "{{ sso_rds_endpoint }}"
+    login_port: "{{ sso_rds_port }}"
+    login_user: "{{ sso_rds_admin.username }}"
+    login_password: "{{ sso_rds_admin.password }}"
+  loop: "{{ sso_db_next_login.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.user | default('') }}"
+  when:
+    - sso_rotate == 'db-passwords'
+    - item.query_result is not defined
+  no_log: true
+
+- name: Switch the DSNs in the SSO secret to the new passwords
+  sso_secret:
+    op: promote
+    action: db-passwords
+    secret_id: "{{ secret_name }}"
+    region: "{{ secret_region }}"
+    environment: "{{ sso_environment }}"
+  delegate_to: localhost
+  run_once: true
+  become: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  when: sso_rotate == 'db-passwords'

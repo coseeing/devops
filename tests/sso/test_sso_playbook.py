@@ -4,12 +4,31 @@ import json
 from pathlib import Path
 from typing import Any
 
+import sys
+
 import jinja2
 import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
 PLAYBOOK = ROOT / "ansible_yaml/sso-playbook.yml"
+sys.path.insert(0, str(ROOT / "ansible_yaml/filter_plugins"))
+
+from sso_filters import sso_secret_values  # noqa: E402
+
+BASE_SECRET = {
+    "HYDRA_DSN": "hydra-dsn",
+    "KRATOS_DSN": "kratos-dsn",
+    "HYDRA_SYSTEM_SECRET": "hydra-secret",
+    "KRATOS_COOKIE_SECRET": "cookie-secret",
+    "KRATOS_CIPHER_SECRET": "cipher-secret",
+    "KRATOS_GOOGLE_CLIENT_ID": "google-id",
+    "KRATOS_GOOGLE_CLIENT_SECRET": "google-secret",
+    "KRATOS_GMAIL_ADDRESS": "sso@example.com",
+    "KRATOS_GMAIL_APP_PASSWORD": "gmail-secret",
+    "OATHKEEPER_SHARED_SECRET": "oathkeeper-secret",
+    "TRUSTED_CONSENT_CLIENT_IDS": "client-id",
+}
 
 
 def load_play() -> dict[str, Any]:
@@ -21,8 +40,10 @@ def named_task(name: str) -> dict[str, Any]:
 
 
 def render_template(source: str, **context: object) -> str:
-    environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    # Ansible templates with trim_blocks enabled.
+    environment = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True)
     environment.filters["to_json"] = json.dumps
+    environment.filters["sso_secret_values"] = sso_secret_values
     return environment.from_string(source).render(**context)
 
 
@@ -35,7 +56,7 @@ def render_compose(secret_data: dict[str, str] | None = None) -> str:
         deploy_domain="sso.dev.coseeing.org",
         project_postfix="-dev",
         image_name="622913514517.dkr.ecr.ap-northeast-1.amazonaws.com/sso-center:dev",
-        secret_data=secret_data or {},
+        secret_data=secret_data or BASE_SECRET,
         traefik_router_prefix="sso-service-dev--",
         traefik_labels_list=["traefik.http.routers.center.rule=test"],
         traefik_labels_hydra=["traefik.http.routers.hydra.rule=test"],
@@ -47,12 +68,27 @@ def render_compose(secret_data: dict[str, str] | None = None) -> str:
     )
 
 
-def test_first_task_asserts_traefik_exists() -> None:
+def test_first_task_is_read_only_preflight() -> None:
     tasks = load_play()["tasks"]
-    assert tasks[0]["name"] == "Check existing Traefik configuration"
-    assert tasks[0]["stat"]["path"] == "{{ traefik_path }}/traefik.yml"
-    assert tasks[1]["name"] == "Require existing Traefik configuration"
-    assertion = tasks[1]["assert"]
+    assert tasks[0]["ansible.builtin.include_tasks"] == "sso/preflight.yml"
+    preflight = yaml.safe_load((ROOT / "ansible_yaml/sso/preflight.yml").read_text())
+    for task in preflight:
+        module = next(k for k in task if k in (
+            "ansible.builtin.assert", "sso_secret"))
+        if module == "sso_secret":
+            assert task["sso_secret"]["op"] == "check"
+            assert task["become"] is False
+    prod = next(t for t in preflight if "prod" in str(t.get("when", "")))
+    assert "missing.encryption" in prod["ansible.builtin.assert"]["that"][0]
+    assert "KRATOS_CIPHER_SECRET must be exactly 32" in prod["ansible.builtin.assert"]["fail_msg"]
+
+
+def test_traefik_is_checked_before_anything_changes() -> None:
+    tasks = load_play()["tasks"]
+    assert tasks[1]["name"] == "Check existing Traefik configuration"
+    assert tasks[1]["stat"]["path"] == "{{ traefik_path }}/traefik.yml"
+    assert tasks[2]["name"] == "Require existing Traefik configuration"
+    assertion = tasks[2]["assert"]
     assert assertion["that"] == ["sso_traefik_config.stat.exists"]
     assert "主機上沒有 Traefik" in assertion["fail_msg"]
     assert "entry 網路" in assertion["fail_msg"]
@@ -72,19 +108,7 @@ def test_env_file_is_private_and_not_logged() -> None:
 
 def test_env_template_omits_missing_old_secrets() -> None:
     content = named_task("Write SSO environment file")["copy"]["content"]
-    base_secret = {
-        "HYDRA_DSN": "hydra-dsn",
-        "KRATOS_DSN": "kratos-dsn",
-        "HYDRA_SYSTEM_SECRET": "hydra-secret",
-        "KRATOS_COOKIE_SECRET": "cookie-secret",
-        "KRATOS_CIPHER_SECRET": "cipher-secret",
-        "KRATOS_GOOGLE_CLIENT_ID": "google-id",
-        "KRATOS_GOOGLE_CLIENT_SECRET": "google-secret",
-        "KRATOS_GMAIL_ADDRESS": "sso@example.com",
-        "KRATOS_GMAIL_APP_PASSWORD": "gmail-secret",
-        "OATHKEEPER_SHARED_SECRET": "oathkeeper-secret",
-        "TRUSTED_CONSENT_CLIENT_IDS": "client-id",
-    }
+    base_secret = BASE_SECRET
     without_old = render_template(
         content,
         deploy_domain="sso.dev.coseeing.org",
@@ -92,7 +116,9 @@ def test_env_template_omits_missing_old_secrets() -> None:
         project_postfix="-dev",
         secret_data=base_secret,
     )
-    assert "_OLD=" not in without_old
+    assert "_OLD" not in without_old
+    assert "HYDRA_SYSTEM_SECRET_0=hydra-secret" in without_old
+    assert "HYDRA_SYSTEM_SECRET_1" not in without_old
     assert "CENTER_" not in without_old
     assert "OATHKEEPER_SHARED_SECRET=oathkeeper-secret" in without_old
 
@@ -101,9 +127,34 @@ def test_env_template_omits_missing_old_secrets() -> None:
         deploy_domain="sso.dev.coseeing.org",
         deploy_tag="dev",
         project_postfix="-dev",
-        secret_data={**base_secret, "HYDRA_SYSTEM_SECRET_OLD": "old-hydra"},
+        secret_data={
+            **base_secret,
+            "HYDRA_SYSTEM_SECRET_OLD": "old-hydra",
+            "KRATOS_COOKIE_SECRET_OLD": ["old-cookie-1", "old-cookie-2"],
+        },
     )
-    assert "HYDRA_SYSTEM_SECRET_OLD=old-hydra" in with_old
+    assert "HYDRA_SYSTEM_SECRET_0=hydra-secret\nHYDRA_SYSTEM_SECRET_1=old-hydra\n" in with_old
+    assert "KRATOS_COOKIE_SECRET_2=old-cookie-2" in with_old
+    assert "KRATOS_CIPHER_SECRET_1" not in with_old
+
+
+def test_compose_lists_every_secret_value_new_first() -> None:
+    secret = {**BASE_SECRET, "HYDRA_SYSTEM_SECRET_OLD": ["h1", "h2"],
+              "KRATOS_CIPHER_SECRET_OLD": "c1"}
+    services = yaml.safe_load(render_compose(secret))["services"]
+    hydra = services["hydra"]["environment"]
+    assert [hydra[f"SECRETS_SYSTEM_{i}"] for i in range(3)] == [
+        "${HYDRA_SYSTEM_SECRET_0}", "${HYDRA_SYSTEM_SECRET_1}", "${HYDRA_SYSTEM_SECRET_2}"]
+    kratos = services["kratos"]["environment"]
+    assert kratos["SECRETS_COOKIE_0"] == "${KRATOS_COOKIE_SECRET_0}"
+    assert "SECRETS_COOKIE_1" not in kratos
+    assert kratos["SECRETS_CIPHER_1"] == "${KRATOS_CIPHER_SECRET_1}"
+
+
+def test_compose_without_old_values_has_single_entries() -> None:
+    hydra = yaml.safe_load(render_compose())["services"]["hydra"]["environment"]
+    assert hydra["SECRETS_SYSTEM_0"] == "${HYDRA_SYSTEM_SECRET_0}"
+    assert "SECRETS_SYSTEM_1" not in hydra
 
 
 def test_compose_internal_urls_are_environment_scoped() -> None:
