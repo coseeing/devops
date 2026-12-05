@@ -1,0 +1,43 @@
+# Runs first. Read only: nothing on AWS, RDS or the host changes before these
+# checks pass.
+- name: Validate the SSO rotation request
+  ansible.builtin.assert:
+    that:
+      - sso_rotate in sso_rotation_actions
+      - sso_rotate == 'none' or (sso_rotation_id is match('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'))
+    fail_msg: >-
+      sso_rotate must be one of {{ sso_rotation_actions | join(', ') }}, and a
+      rotation needs sso_rotation_id (letters, digits, '.', '_', '-'; up to 64
+      characters, unique per rotation, for example {{ sso_environment }}-hydra-system-2026-12-05).
+    quiet: true
+
+- name: Read SSO secret key names (read only)
+  sso_secret:
+    op: check
+    secret_id: "{{ secret_name }}"
+    region: "{{ secret_region }}"
+    environment: "{{ sso_environment }}"
+  delegate_to: localhost
+  run_once: true
+  become: false
+  check_mode: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  register: sso_secret_preflight
+
+- name: Require the prod Hydra/Kratos encryption secrets before changing anything
+  ansible.builtin.assert:
+    that:
+      - sso_secret_preflight.missing.encryption | length == 0
+      - sso_secret_preflight.missing.invalid | select('match', '^(HYDRA|KRATOS)_') | list | length == 0
+    fail_msg: >-
+      prod never generates Hydra/Kratos encryption secrets. Missing:
+      {{ sso_secret_preflight.missing.encryption | join(', ') or 'none' }}.
+      Invalid: {{ sso_secret_preflight.missing.invalid | join(', ') or 'none' }}
+      (KRATOS_CIPHER_SECRET must be exactly 32 characters; _OLD values must be a
+      string or a JSON list of strings). Copy the values the old prod host uses
+      into the Secrets Manager secret {{ secret_name }} ({{ secret_region }}),
+      Plaintext JSON keys HYDRA_SYSTEM_SECRET, KRATOS_COOKIE_SECRET and
+      KRATOS_CIPHER_SECRET, then re-run. See docs/sso-online-deployment-sop.md section D step 1.
+    quiet: true
+  when: sso_environment == 'prod'
