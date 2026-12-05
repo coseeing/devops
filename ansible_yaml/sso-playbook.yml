@@ -16,10 +16,78 @@
       - sso-hydra
       - sso-kratos-schemas
       - sso-oathkeeper
+    sso_environment: "{{ 'dev' if project_postfix == '-dev' else 'prod' }}"
+    sso_network: "sso{{ project_postfix }}"
+    sso_hydra_admin_url: "http://sso-hydra-admin{{ project_postfix }}:4445"
+    sso_curl_image: curlimages/curl:8.7.1
+    # coseeing-main RDS (MySQL 8.4). The admin login is the RDS-managed secret:
+    # RDS rotates it, so it is read on every run and never copied elsewhere.
+    # Set sso_rds_admin_secret to '' to skip database management entirely.
+    sso_rds_admin_secret: "rds!db-dcb3e80b-c4ab-4ccd-ba72-e9bcb2917708"
+    sso_rds_endpoint: coseeing-main.c36wy6akucw9.ap-northeast-1.rds.amazonaws.com
+    sso_rds_port: 3306
+    sso_manage_databases: "{{ sso_rds_admin_secret | length > 0 }}"
+    sso_databases:
+      HYDRA_DSN:
+        user: "sso_hydra_{{ sso_environment }}"
+        database: "{{ 'hydra_dev' if sso_environment == 'dev' else 'hydra' }}"
+      KRATOS_DSN:
+        user: "sso_kratos_{{ sso_environment }}"
+        database: "{{ 'kratos_dev' if sso_environment == 'dev' else 'kratos' }}"
+    # Only for an intentionally empty prod database; never set by the workflow.
+    sso_allow_empty_prod_db: false
+    sso_admin_client_id: sso-admin
+    sso_admin_audience: https://sso.coseeing.org/admin
+    sso_admin_client_definition:
+      client_id: "{{ sso_admin_client_id }}"
+      client_name: sso-admin
+      grant_types: [client_credentials]
+      response_types: []
+      scope: sso.admin
+      audience: ["{{ sso_admin_audience }}"]
+      token_endpoint_auth_method: client_secret_basic
+    sso_admin_token_check_argv:
+      - docker
+      - run
+      - --rm
+      - -i
+      - --network
+      - "{{ sso_network }}"
+      - "{{ sso_curl_image }}"
+      - --silent
+      - --show-error
+      - --output
+      - /dev/null
+      - --write-out
+      - "%{http_code}"
+      - --config
+      - "-"
+      - --data-urlencode
+      - grant_type=client_credentials
+      - --data-urlencode
+      - scope=sso.admin
+      - --data-urlencode
+      - "audience={{ sso_admin_audience }}"
+      - "http://sso-hydra{{ project_postfix }}:4444/oauth2/token"
+    # Explicit, opt-in rotation (Run Ansible inputs sso_rotate / sso_rotation_id).
+    sso_rotate: none
+    sso_rotation_id: ""
+    sso_rotation_actions:
+      - none
+      - hydra-system
+      - kratos-cookie
+      - kratos-cipher
+      - oathkeeper
+      - db-passwords
+      - sso-admin-client
+      - drop-old-kratos-cookie
   collections:
     - community.docker
     - community.aws
   tasks:
+    - name: Run SSO preflight checks (read only)
+      ansible.builtin.include_tasks: sso/preflight.yml
+
     - name: Check existing Traefik configuration
       stat:
         path: "{{ traefik_path }}/traefik.yml"
@@ -30,6 +98,56 @@
         that:
           - sso_traefik_config.stat.exists
         fail_msg: "主機上沒有 Traefik（{{ traefik_path }}），SSO 需要既有的 Traefik 與 entry 網路"
+
+    - name: Require RDS management for a db-passwords rotation
+      ansible.builtin.assert:
+        that:
+          - sso_rotate != 'db-passwords' or sso_manage_databases | bool
+        fail_msg: "db-passwords rotation needs sso_rds_admin_secret"
+        quiet: true
+
+    - name: Read RDS admin credentials and existing SSO MySQL users
+      ansible.builtin.include_tasks: sso/database-precheck.yml
+      when: sso_manage_databases | bool
+
+    - name: Create missing SSO secret keys and apply a requested rotation
+      ansible.builtin.include_tasks: sso/secrets.yml
+
+    - name: Create missing SSO databases and users on RDS
+      ansible.builtin.include_tasks: sso/database.yml
+      when: sso_manage_databases | bool
+
+    - name: Read SSO secret key status after bootstrap (read only)
+      sso_secret:
+        op: check
+        secret_id: "{{ secret_name }}"
+        region: "{{ secret_region }}"
+        environment: "{{ sso_environment }}"
+      delegate_to: localhost
+      run_once: true
+      become: false
+      check_mode: false
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      register: sso_secret_ready
+
+    - name: Require every SSO secret key before deploying
+      ansible.builtin.assert:
+        that:
+          - sso_secret_ready.missing.manual | length == 0
+          - sso_secret_ready.missing.encryption | length == 0
+          - sso_secret_ready.missing.generated | length == 0
+          - sso_secret_ready.missing.invalid | length == 0
+        fail_msg: >-
+          {{ secret_name }} ({{ secret_region }}) is not complete. Add by hand:
+          {{ (sso_secret_ready.missing.manual + sso_secret_ready.missing.encryption + sso_secret_ready.missing.generated) | join(', ') or 'none' }}.
+          Fix invalid: {{ sso_secret_ready.missing.invalid | join(', ') or 'none' }}.
+          A missing HYDRA_DSN/KRATOS_DSN means its MySQL user already exists
+          (or RDS management is off), so its password is unknown: enter that DSN by hand.
+          Google OAuth and Gmail values come from their consoles
+          (docs/sso-online-deployment-sop.md section A.3). Everything else this run could
+          generate is already stored, so re-running after adding them is safe.
+        quiet: true
 
     - name: Include common preparation tasks
       include_tasks: common/pre-common.yml
@@ -83,18 +201,11 @@
           POSTFIX={{ project_postfix }}
           HYDRA_DSN={{ secret_data.HYDRA_DSN }}
           KRATOS_DSN={{ secret_data.KRATOS_DSN }}
-          HYDRA_SYSTEM_SECRET={{ secret_data.HYDRA_SYSTEM_SECRET }}
-          {% if 'HYDRA_SYSTEM_SECRET_OLD' in secret_data %}
-          HYDRA_SYSTEM_SECRET_OLD={{ secret_data.HYDRA_SYSTEM_SECRET_OLD }}
-          {% endif %}
-          KRATOS_COOKIE_SECRET={{ secret_data.KRATOS_COOKIE_SECRET }}
-          {% if 'KRATOS_COOKIE_SECRET_OLD' in secret_data %}
-          KRATOS_COOKIE_SECRET_OLD={{ secret_data.KRATOS_COOKIE_SECRET_OLD }}
-          {% endif %}
-          KRATOS_CIPHER_SECRET={{ secret_data.KRATOS_CIPHER_SECRET }}
-          {% if 'KRATOS_CIPHER_SECRET_OLD' in secret_data %}
-          KRATOS_CIPHER_SECRET_OLD={{ secret_data.KRATOS_CIPHER_SECRET_OLD }}
-          {% endif %}
+          {% for key in ['HYDRA_SYSTEM_SECRET', 'KRATOS_COOKIE_SECRET', 'KRATOS_CIPHER_SECRET'] %}
+          {% for value in secret_data | sso_secret_values(key) %}
+          {{ key }}_{{ loop.index0 }}={{ value }}
+          {% endfor %}
+          {% endfor %}
           KRATOS_GOOGLE_CLIENT_ID={{ secret_data.KRATOS_GOOGLE_CLIENT_ID }}
           KRATOS_GOOGLE_CLIENT_SECRET={{ secret_data.KRATOS_GOOGLE_CLIENT_SECRET }}
           KRATOS_GMAIL_ADDRESS={{ secret_data.KRATOS_GMAIL_ADDRESS }}
@@ -127,10 +238,9 @@
                   condition: service_completed_successfully
               environment: &hydra-env
                 DSN: ${HYDRA_DSN}
-                SECRETS_SYSTEM_0: ${HYDRA_SYSTEM_SECRET}
-          {% if 'HYDRA_SYSTEM_SECRET_OLD' in secret_data %}
-                SECRETS_SYSTEM_1: ${HYDRA_SYSTEM_SECRET_OLD}
-          {% endif %}
+          {% for value in secret_data | sso_secret_values('HYDRA_SYSTEM_SECRET') %}
+                SECRETS_SYSTEM_{{ loop.index0 }}: ${HYDRA_SYSTEM_SECRET_{{ loop.index0 }}}
+          {% endfor %}
                 SERVE_PUBLIC_CORS_ENABLED: "true"
                 SERVE_PUBLIC_CORS_ALLOWED_ORIGINS: https://admin-a11yvillage.coseeing.org,https://admin-a11yvillage-dev.coseeing.org,http://localhost:8000,http://127.0.0.1:8000
                 SERVE_PUBLIC_CORS_ALLOWED_METHODS: GET,POST,PUT,PATCH,DELETE,OPTIONS
@@ -184,14 +294,12 @@
               environment: &kratos-env
                 DSN: ${KRATOS_DSN}
                 LOG_LEVEL: ${LOG_LEVEL}
-                SECRETS_COOKIE_0: ${KRATOS_COOKIE_SECRET}
-          {% if 'KRATOS_COOKIE_SECRET_OLD' in secret_data %}
-                SECRETS_COOKIE_1: ${KRATOS_COOKIE_SECRET_OLD}
-          {% endif %}
-                SECRETS_CIPHER_0: ${KRATOS_CIPHER_SECRET}
-          {% if 'KRATOS_CIPHER_SECRET_OLD' in secret_data %}
-                SECRETS_CIPHER_1: ${KRATOS_CIPHER_SECRET_OLD}
-          {% endif %}
+          {% for value in secret_data | sso_secret_values('KRATOS_COOKIE_SECRET') %}
+                SECRETS_COOKIE_{{ loop.index0 }}: ${KRATOS_COOKIE_SECRET_{{ loop.index0 }}}
+          {% endfor %}
+          {% for value in secret_data | sso_secret_values('KRATOS_CIPHER_SECRET') %}
+                SECRETS_CIPHER_{{ loop.index0 }}: ${KRATOS_CIPHER_SECRET_{{ loop.index0 }}}
+          {% endfor %}
                 SELFSERVICE_METHODS_OIDC_CONFIG_PROVIDERS_0_CLIENT_ID: ${KRATOS_GOOGLE_CLIENT_ID}
                 SELFSERVICE_METHODS_OIDC_CONFIG_PROVIDERS_0_CLIENT_SECRET: ${KRATOS_GOOGLE_CLIENT_SECRET}
                 COURIER_SMTP_CONNECTION_URI: smtp://${KRATOS_GMAIL_ADDRESS}:${KRATOS_GMAIL_APP_PASSWORD}@smtp.gmail.com:587/?starttls=true
@@ -313,3 +421,7 @@
 
     - name: Include common deployment tasks
       include_tasks: common/post-common.yml
+
+    - name: Create the sso-admin client, finish rotations and check health
+      ansible.builtin.include_tasks: sso/post-deploy.yml
+      when: not ansible_check_mode
