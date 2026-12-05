@@ -14,11 +14,14 @@ ROOT = Path(__file__).resolve().parents[2]
 PLAYBOOK = ROOT / "ansible_yaml/sso-playbook.yml"
 sys.path.insert(0, str(ROOT / "ansible_yaml/filter_plugins"))
 
-from sso_filters import sso_secret_values  # noqa: E402
+from compose_filters import redact_secrets  # noqa: E402
+from sso_filters import sso_dsn_strict_sql_mode, sso_secret_values  # noqa: E402
+
+POST_COMMON = ROOT / "ansible_yaml/common/post-common.yml"
 
 BASE_SECRET = {
-    "HYDRA_DSN": "hydra-dsn",
-    "KRATOS_DSN": "kratos-dsn",
+    "HYDRA_DSN": "mysql://sso_hydra_dev:hpw@tcp(db:3306)/hydra_dev?max_conns=20",
+    "KRATOS_DSN": "mysql://sso_kratos_dev:kpw@tcp(db:3306)/kratos_dev?max_conns=20",
     "HYDRA_SYSTEM_SECRET": "hydra-secret",
     "KRATOS_COOKIE_SECRET": "cookie-secret",
     "KRATOS_CIPHER_SECRET": "cipher-secret",
@@ -44,6 +47,7 @@ def render_template(source: str, **context: object) -> str:
     environment = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True)
     environment.filters["to_json"] = json.dumps
     environment.filters["sso_secret_values"] = sso_secret_values
+    environment.filters["sso_dsn_strict_sql_mode"] = sso_dsn_strict_sql_mode
     environment.filters["bool"] = bool
     return environment.from_string(source).render(**context)
 
@@ -355,3 +359,95 @@ def test_other_stacks_routing_the_same_host_are_detected() -> None:
     assert other_routers(lines, "sso.dev.coseeing.org", "sso-dev") == []
     # Once the old stack is stopped it is no longer listed by `docker ps`.
     assert other_routers(lines[1:], "sso.coseeing.org", "sso-prod") == []
+
+
+def test_env_dsns_force_strict_sql_mode_without_changing_the_secret() -> None:
+    content = named_task("Write SSO environment file")["copy"]["content"]
+    rendered = render_template(
+        content,
+        deploy_domain="sso.dev.coseeing.org",
+        deploy_tag="dev",
+        sso_suffix="-dev",
+        secret_data=BASE_SECRET,
+    )
+    lines = dict(line.split("=", 1) for line in rendered.splitlines() if "=" in line)
+    for key in ("HYDRA_DSN", "KRATOS_DSN"):
+        assert lines[key] == sso_dsn_strict_sql_mode(BASE_SECRET[key])
+        assert lines[key].startswith(BASE_SECRET[key] + "&sql_mode=%27")
+        assert "STRICT_TRANS_TABLES" in lines[key]
+
+
+def test_migrations_never_restart_so_compose_up_cannot_wait_forever() -> None:
+    services = yaml.safe_load(render_compose())["services"]
+    for name in ("hydra-migrate", "kratos-migrate"):
+        assert services[name]["restart"] == "no"
+    for name in ("hydra", "hydra-admin"):
+        assert services[name]["depends_on"]["hydra-migrate"] == {
+            "condition": "service_completed_successfully"}
+    for name in ("kratos", "kratos-admin"):
+        assert services[name]["depends_on"]["kratos-migrate"] == {
+            "condition": "service_completed_successfully"}
+
+
+def test_sso_opts_in_to_a_bounded_compose_start_with_diagnostics() -> None:
+    play_vars = load_play()["vars"]
+    assert play_vars["compose_wait"] is True
+    assert 0 < play_vars["compose_wait_timeout"] < play_vars["compose_up_timeout"] <= 1800
+    assert play_vars["compose_failure_diagnostics"] is True
+    names = [task["name"] for task in load_play()["tasks"]]
+    redact = named_task("Remember SSO secret values to mask in compose diagnostics")
+    assert redact["no_log"] is True
+    assert names.index(redact["name"]) < names.index("Include common deployment tasks")
+
+
+def load_post_common() -> list[dict[str, Any]]:
+    return yaml.safe_load(POST_COMMON.read_text())
+
+
+def test_post_common_compose_start_is_bounded_and_rescued() -> None:
+    start = next(t for t in load_post_common() if t["name"] == "Start the compose project")
+    run = start["block"][0]
+    assert run["name"] == "Run"
+    assert run["register"] == "compose_result"
+    module = run["docker_compose_v2"]
+    assert module["project_src"] == "{{ docker_compose_dir }}"
+    assert module["wait"] == "{{ compose_wait | default(false) | bool }}"
+    assert "compose_wait_timeout" in module["wait_timeout"]
+    # Other playbooks keep their old behaviour: no wait, no hard limit.
+    assert run["timeout"] == "{{ compose_up_timeout | default(0) | int }}"
+
+    rescue = start["rescue"]
+    diagnostics, stop = rescue
+    assert diagnostics["when"] == "compose_failure_diagnostics | default(false) | bool"
+    assert "ansible.builtin.fail" in stop
+    assert "redact_secrets" in stop["ansible.builtin.fail"]["msg"]
+    steps = {task["name"]: task for task in diagnostics["block"]}
+    ps = steps["List compose containers after the failed start"]["ansible.builtin.command"]
+    assert ps["argv"][:4] == ["docker", "compose", "ps", "--all"]
+    logs = steps["Read the last 100 log lines of each failed service"]["ansible.builtin.shell"]
+    assert "--tail 100" in logs["cmd"]
+    # The real Ory error sits above a stack trace longer than 100 lines.
+    assert "ERROR" in logs["cmd"] and "^Error " in logs["cmd"]
+    assert ".env" not in logs["cmd"]
+    for name in ("Show compose containers (secrets masked)",
+                 "Show logs of the failed services (secrets masked)"):
+        assert "redact_secrets(compose_log_redact" in steps[name]["ansible.builtin.debug"]["msg"]
+        assert "no_log" not in steps[name]
+
+
+def test_failure_logs_are_masked_with_the_sso_secret_values() -> None:
+    log = "dial mysql://sso_hydra_dev:hpw@tcp(db:3306)/hydra_dev failed; cookie=cookie-secret"
+    masked = redact_secrets(log, list(BASE_SECRET.values()))
+    assert "hpw" not in masked
+    assert "cookie-secret" not in masked
+
+
+def test_workflow_has_a_job_timeout_and_ssh_keepalive() -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ansible.yml").read_text())
+    job = workflow["jobs"]["deploy"]
+    assert 0 < job["timeout-minutes"] <= 60
+    step = next(s for s in job["steps"] if s["name"] == "Run Ansible Playbook")
+    ssh_args = step["env"]["ANSIBLE_SSH_ARGS"]
+    assert "ServerAliveInterval=30" in ssh_args
+    # Keep Ansible's defaults, which ANSIBLE_SSH_ARGS replaces.
+    assert "ControlMaster=auto" in ssh_args and "ControlPersist=60s" in ssh_args
