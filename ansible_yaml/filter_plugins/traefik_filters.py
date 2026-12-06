@@ -53,6 +53,12 @@ class FilterModule:
             if isinstance(node, dict):
                 for k, v in node.items():
                     walk(f"{prefix}.{k}" if prefix else k, v)
+            elif isinstance(node, list) and all(not isinstance(i, (dict, list)) for i in node):
+                # Traefik reads a list of values from one comma-separated
+                # label. An indexed key (`prefixes[0]=/kratos`) is accepted
+                # without error but decodes to an empty list, so a
+                # stripPrefix middleware would silently strip nothing.
+                out.append(f"traefik.{prefix}={','.join(str(i) for i in node)}")
             elif isinstance(node, list):
                 for i, item in enumerate(node):
                     walk(f"{prefix}[{i}]", item)
