@@ -16,6 +16,10 @@
     # sso.coseeing.org, so the existing certificate is served from the first
     # request after cutover. A resolver is certificate storage in Traefik's
     # static config, not a route, so sharing it cannot make both stacks answer.
+    # Behind the Cloudflare proxy neither resolver can pass the TLS-ALPN
+    # challenge (and the security group blocks DNS-only), so Traefik only logs
+    # the ACME failure and serves its default certificate to Cloudflare (zone
+    # SSL mode Full). That never fails a deploy: see SOP A.5.
     traefik_certresolver: "{{ 'sso-dev' if sso_suffix == '-dev' else 'sso--sso' }}"
     traefik_router_prefix: "sso-service{{ sso_suffix }}--"
     project_name: sso
