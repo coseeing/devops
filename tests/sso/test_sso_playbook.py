@@ -64,7 +64,7 @@ def render_compose(secret_data: dict[str, str] | None = None, postfix: str = "-d
         task["copy"]["content"],
         ecr_location="622913514517.dkr.ecr.ap-northeast-1.amazonaws.com",
         deploy_tag="dev",
-        deploy_domain="sso.dev.coseeing.org",
+        deploy_domain="sso-dev.coseeing.org",
         project_postfix=postfix,
         sso_suffix=suffix,
         sso_compose_project=play_var("sso_compose_project", sso_suffix=suffix),
@@ -127,7 +127,7 @@ def test_env_template_omits_missing_old_secrets() -> None:
     base_secret = BASE_SECRET
     without_old = render_template(
         content,
-        deploy_domain="sso.dev.coseeing.org",
+        deploy_domain="sso-dev.coseeing.org",
         deploy_tag="dev",
         sso_suffix="-dev",
         secret_data=base_secret,
@@ -140,7 +140,7 @@ def test_env_template_omits_missing_old_secrets() -> None:
 
     with_old = render_template(
         content,
-        deploy_domain="sso.dev.coseeing.org",
+        deploy_domain="sso-dev.coseeing.org",
         deploy_tag="dev",
         sso_suffix="-dev",
         secret_data={
@@ -313,8 +313,14 @@ def test_domain_json_and_ansible_workflow_register_sso() -> None:
     domains = json.loads((ROOT / ".github/workflows/config/domain.json").read_text())
     assert domains["sso"] == {
         "prod": {"domain": "sso.coseeing.org"},
-        "dev": {"domain": "sso.dev.coseeing.org"},
+        "dev": {"domain": "sso-dev.coseeing.org"},
     }
+    # Cloudflare's free Universal SSL covers only coseeing.org and
+    # *.coseeing.org; a deeper name (sso.dev.coseeing.org) gets no edge
+    # certificate and the record cannot be DNS-only (SOP A.5).
+    for env in domains["sso"].values():
+        label, _, zone = env["domain"].partition(".")
+        assert zone == "coseeing.org" and label and "." not in label
     workflow = yaml.safe_load((ROOT / ".github/workflows/ansible.yml").read_text())
     triggers = workflow.get("on", workflow.get(True))
     options = triggers["workflow_dispatch"]["inputs"]["deploy_type"]["options"]
@@ -377,12 +383,12 @@ def test_other_stacks_routing_the_same_host_are_detected() -> None:
     lines = [
         ps_line("sso-center-1", "sso", "Host(`sso.coseeing.org`) && PathPrefix(`/center`)"),
         ps_line("sso-center-prod", "sso-prod", "Host(`sso.coseeing.org`) && PathPrefix(`/center`)"),
-        ps_line("sso-center-dev", "sso-dev", "Host(`sso.dev.coseeing.org`) && PathPrefix(`/center`)"),
+        ps_line("sso-center-dev", "sso-dev", "Host(`sso-dev.coseeing.org`) && PathPrefix(`/center`)"),
         ps_line("web", "coseeing-web", "Host(`coseeing.org`)"),
         json.dumps({"Names": "plain", "Labels": ""}),
     ]
     assert other_routers(lines, "sso.coseeing.org", "sso-prod") == ["sso-center-1"]
-    assert other_routers(lines, "sso.dev.coseeing.org", "sso-dev") == []
+    assert other_routers(lines, "sso-dev.coseeing.org", "sso-dev") == []
     # Once the old stack is stopped it is no longer listed by `docker ps`.
     assert other_routers(lines[1:], "sso.coseeing.org", "sso-prod") == []
 
@@ -391,7 +397,7 @@ def test_env_dsns_force_strict_sql_mode_without_changing_the_secret() -> None:
     content = named_task("Write SSO environment file")["copy"]["content"]
     rendered = render_template(
         content,
-        deploy_domain="sso.dev.coseeing.org",
+        deploy_domain="sso-dev.coseeing.org",
         deploy_tag="dev",
         sso_suffix="-dev",
         secret_data=BASE_SECRET,

@@ -2,7 +2,7 @@
 
 這是 SSO 線上部署（dev、prod）唯一的 SOP，取代原本 devops 的 `docs/sso-deployment-sop.md` 與 SSO repo 的 `docs/sso-deploy-prerequisites-sop.md`。本機開發仍以 `coseeing/SSO` 的 README 為準。
 
-本 SOP 適用於 `coseeing/SSO` 的 Kratos、Hydra、Kratos schemas、Oathkeeper 與 center，部署目標固定為 AWS 帳號 `622913514517`、Region `ap-northeast-1`。prod 使用 `sso.coseeing.org` 與 `/data/sso-prod`；dev 使用 `sso.dev.coseeing.org` 與 `/data/sso-dev`。新的兩套環境都在 `coseeing-stack-v2` 這台主機上（EC2 `coseeing-instance`，`i-02a1656d9b919d1d1`）。**舊的 prod SSO 在另一台主機上**，devops 這邊無法操作它，由能操作它的人配合維護窗口與 dump；prod 切換是把 `sso.coseeing.org` 的 DNS 從舊主機改指向 `coseeing-instance`（D 節）。新 stack 的每個名稱仍都帶 `-prod`／`-dev`，不與舊式 stack 的名稱共用（A.5）。
+本 SOP 適用於 `coseeing/SSO` 的 Kratos、Hydra、Kratos schemas、Oathkeeper 與 center，部署目標固定為 AWS 帳號 `622913514517`、Region `ap-northeast-1`。prod 使用 `sso.coseeing.org` 與 `/data/sso-prod`；dev 使用 `sso-dev.coseeing.org` 與 `/data/sso-dev`。新的兩套環境都在 `coseeing-stack-v2` 這台主機上（EC2 `coseeing-instance`，`i-02a1656d9b919d1d1`）。**舊的 prod SSO 在另一台主機上**，devops 這邊無法操作它，由能操作它的人配合維護窗口與 dump；prod 切換是把 `sso.coseeing.org` 的 DNS 從舊主機改指向 `coseeing-instance`（D 節）。新 stack 的每個名稱仍都帶 `-prod`／`-dev`，不與舊式 stack 的名稱共用（A.5）。
 
 dev 的資料來自 prod 的 mysqldump（`kratos`、`hydra` 匯入 `kratos_dev`、`hydra_dev`），所以 dev 有真實使用者：dev 必須使用與 prod 完全相同的 Hydra/Kratos 加密 secret，而且 dev 的信一律送進本機的 mail sink（mailpit），不寄給真人（C 節）。
 
@@ -89,7 +89,7 @@ Google 登入（Kratos OIDC）：
 新環境沿用**既有**的 Google OAuth client，只為它新增第二個 client secret（負責人決定，不另建 client）：
 
 1. Google Cloud Console → **APIs & Services** → **Credentials** → **OAuth 2.0 Client IDs** → 開啟目前 SSO 使用的 client。
-2. **Authorized redirect URIs** 加上 dev 的 `https://sso.dev.coseeing.org/kratos/self-service/methods/oidc/callback/google`。prod 的 `https://sso.coseeing.org/kratos/self-service/methods/oidc/callback/google` 舊環境已在用，保留不動。儲存。
+2. **Authorized redirect URIs** 加上 dev 的 `https://sso-dev.coseeing.org/kratos/self-service/methods/oidc/callback/google`。prod 的 `https://sso.coseeing.org/kratos/self-service/methods/oidc/callback/google` 舊環境已在用，保留不動。儲存。
 3. 在 **Client secrets** 按 **Add secret**（一個 client 最多兩個 secret）。新 secret 只會完整顯示一次，直接複製。
 4. 在 Secrets Manager 的 `prod/sso` 與 `dev/sso` 都填入：`KRATOS_GOOGLE_CLIENT_ID` 為這個 client 的 ID（與舊環境相同），`KRATOS_GOOGLE_CLIENT_SECRET` 為步驟 3 的新 secret。
 5. OAuth consent screen 若在 testing 狀態，測試帳號要加進 test users。
@@ -130,9 +130,13 @@ devops repository 的 GitHub Environment `a11y-village-production` 另需既有�
 ### 5. 確認 Traefik、DNS 與 Cloudflare
 
 - 主機必須已存在 `/data/entry/entry/traefik.yml` 與 Docker network `entry`。SSO playbook 會在任何安裝或寫檔前檢查 Traefik；不存在會停止。certresolver：prod 使用 `sso--sso`，dev 使用 `sso-dev`；resolver 不存在時 playbook 會加進 `traefik.yml` 並重啟 Traefik。resolver 只是 Traefik 靜態設定裡的憑證儲存，不是路由。
-- 建立 `sso.dev.coseeing.org` 的 DNS 記錄並指向 `coseeing-stack-v2` EC2。
-- `sso.coseeing.org` 目前指向**舊 prod 主機**（另一台機器）。切換時才在 Cloudflare 把它改指向 `coseeing-instance`（D.7）；在那之前，新 prod 只能用 `--resolve`／hosts 檔驗證，而且 Traefik 還拿不到 `sso.coseeing.org` 的正式憑證（TLS-ALPN challenge 要等 DNS 指過來才會成功）。
-- 若 Cloudflare proxy 影響首次 TLS-ALPN 憑證簽發，依 H 節暫時切成 DNS only，簽發完成後再恢復 proxy。
+- 在 Cloudflare 建立 `sso-dev` 的 A 記錄（`sso-dev.coseeing.org`），指向 `coseeing-instance` 的 Elastic IP，**Proxied**（橘色雲）。
+- `sso.coseeing.org` 目前指向**舊 prod 主機**（另一台機器）。切換時才在 Cloudflare 把它改指向 `coseeing-instance`（D.7）；在那之前，新 prod 只能在主機上用 `--resolve` 驗證（D.6）。
+- **TLS 由 Cloudflare 負責，SSO 的 hostname 只能有一層子網域**：
+  - Cloudflare 免費的 Universal SSL 只涵蓋 `coseeing.org` 與 `*.coseeing.org`（一層）。`sso.dev.coseeing.org` 這種兩層的名稱在 Cloudflare 沒有 edge 憑證，TLS handshake 在 Cloudflare 就失敗，所以 dev 用 `sso-dev.coseeing.org`。不要再建立或使用 `sso.dev.coseeing.org`。
+  - `coseeing-instance` 的 security group（`launch-wizard-1`）的 80/443 只開給 Cloudflare 的 IP，所以 SSO 的記錄一定要 **Proxied**，不能切成 DNS only（切了就連不到主機）。
+  - 因此 Traefik 的 ACME resolver（`sso--sso`、`sso-dev`，TLS-ALPN challenge）**拿不到 Let's Encrypt 憑證**：proxied 時 Let's Encrypt 連到的是 Cloudflare edge，challenge 到不了 Traefik；DNS only 又被 security group 擋掉。這是預期的，不影響部署：Traefik 只在 log 記錄申請失敗並定期重試，router 照常運作，改用 Traefik 的預設自簽憑證；playbook 的健康檢查都在 Docker network 內，不經過 TLS。resolver label 保留，日後改用 DNS-01 或 origin 憑證時不必改 playbook。
+  - Cloudflare zone 的 **SSL/TLS 加密模式必須是 Full**：Cloudflare 以 TLS 連 origin 但不驗證憑證，Traefik 的自簽憑證可以用。**Full (strict)** 會驗證 origin 憑證，目前的設定會得到 Cloudflare 526 錯誤；要改 strict，得先給 Traefik 有效的 origin 憑證（例如 Cloudflare Origin CA 憑證，或 DNS-01 challenge 的 resolver），見 I 節。使用者看到的永遠是 Cloudflare 的 edge 憑證，所以瀏覽器不會出現憑證警告。
 - **名稱隔離**：新 stack 的每個名稱都帶 `-prod`／`-dev`，與舊 SSO stack（SSO repo 的 compose）的名稱不同。舊 prod 不在這台主機上，但這個隔離保留，避免任何人在這台主機上啟動舊式 compose 時互相干擾：
 
   | 項目 | 舊式 SSO stack（SSO repo 的 compose） | 新 prod | 新 dev |
@@ -141,7 +145,7 @@ devops repository 的 GitHub Environment `a11y-village-production` 另需既有�
   | 內部 Docker network | `sso` | `sso-prod` | `sso-dev` |
   | Container | 未指定 `container_name`（`sso-<服務>-1`） | `sso-<服務>-prod` | `sso-<服務>-dev` |
   | Traefik router／service／middleware | `hydra-public--sso`、`center--sso`、`strip-kratos-public-prefix`… | `sso-service-prod--<名稱>` | `sso-service-dev--<名稱>` |
-  | Host rule | `sso.coseeing.org` | `sso.coseeing.org` | `sso.dev.coseeing.org` |
+  | Host rule | `sso.coseeing.org` | `sso.coseeing.org` | `sso-dev.coseeing.org` |
 
   安全網：playbook 每次部署前仍會用 `docker ps` 找出「這台主機上其他 compose project 中、label 含 ``Host(`<domain>`)`` 且正在執行」的 container。只要找到，新 stack 的所有 container 都以 `traefik.enable=false` 部署（不對外回應，內部 health check 照常），並在 log 列出那些 container。舊 prod 在另一台主機，正常情況下不會找到任何 container，新 stack 直接掛上 router。
 
@@ -195,7 +199,7 @@ dev 的資料來自 prod 的 mysqldump（只有 `kratos`、`hydra`），匯入 d
 
 - dev 有 prod 的真實使用者資料（email、密碼雜湊、2FA、Google 連結）。能進 dev 主機或 `hydra_dev`／`kratos_dev` 的人都看得到。
 - dev 必須使用與 prod **完全相同**的 `HYDRA_SYSTEM_SECRET`、`KRATOS_COOKIE_SECRET`、`KRATOS_CIPHER_SECRET`（含 `_OLD` 清單），否則 Hydra 解不開 JWKs，Kratos 解不開 OIDC token。拿到 dev 這三個值的人等於拿到 prod 的。
-- dev 的 Hydra 用 prod 的 JWK 私鑰簽 token，只是 issuer 不同（`https://sso.dev.coseeing.org`）。接 SSO 的服務一定要驗證 `iss`，否則會把 dev 簽的 token 當成 prod 的。dump 裡 prod 的 Kratos session 與 Hydra token 在同一組 secret 下對 dev 也有效，所以 playbook 在匯入後第一次部署時會自動清掉它們（C.4）。
+- dev 的 Hydra 用 prod 的 JWK 私鑰簽 token，只是 issuer 不同（`https://sso-dev.coseeing.org`）。接 SSO 的服務一定要驗證 `iss`，否則會把 dev 簽的 token 當成 prod 的。dump 裡 prod 的 Kratos session 與 Hydra token 在同一組 secret 下對 dev 也有效，所以 playbook 在匯入後第一次部署時會自動清掉它們（C.4）。
 - 之後 prod 每次輪換加密 secret，都要把新值同步到 `dev/sso`（F.4），否則 dev 的下一次部署會在 preflight 停下。
 
 playbook 的保護：
@@ -381,7 +385,7 @@ dump 帶來的是 prod 的 Hydra clients，redirect URI 指向 prod 的網站。
    sh scripts/update-hydra-client.sh
    ```
 
-3. a11yvillage dev 的 SSO 設定要指向 `https://sso.dev.coseeing.org`（issuer 與 JWKS），然後完成一次登入與 callback。
+3. a11yvillage dev 的 SSO 設定要指向 `https://sso-dev.coseeing.org`（issuer 與 JWKS），然後完成一次登入與 callback。
 4. dump 裡其他 client 仍指向 prod 的網站；需要在 dev 測試時同樣用 `PUT` 改。每次重新匯入 dump 後都要重做 C.5。
 
 之後要改 a11yvillage 的 redirect URI、CORS 等設定，用同一個腳本；新 prod 用 `HYDRA_DOCKER_NETWORK=sso-prod`、`HYDRA_ADMIN_URL=http://sso-hydra-admin-prod:4445`。
@@ -391,6 +395,22 @@ dump 帶來的是 prod 的 Hydra clients，redirect URI 指向 prod 的網站。
 ### C.6 另一種做法：空 database 的 dev
 
 不要真實資料時：不設 `SSO_DEV_FROM_DUMP`（或設成 `false`），`dev/sso` 的三個加密 secret 由 playbook 自動產生，migration 建立空 schema，信用 dev 自己的 Gmail 真的寄出。若 dev 先前用過 dump 模式，要先回到乾淨狀態：用新的 `sso_dev_reset_id` 清空 database，並從 `dev/sso` 刪掉三個加密 secret 與其 `_OLD`（否則 preflight 會因為 dev 帶有 prod 的 secret 而停下），再跑 `Run Ansible`。a11yvillage client 要另外建立：用 SSO repo 的 `scripts/export-hydra-client.py` 從 prod 匯出、`scripts/import-hydra-client.py` 匯入 dev（`HYDRA_DOCKER_NETWORK=sso-dev`、`HYDRA_ADMIN_URL=http://sso-hydra-admin-dev:4445`），JSON 存在 mode `0600` 的暫存目錄，用完刪除。
+
+### C.7 dev 網域改名（`sso.dev.coseeing.org` → `sso-dev.coseeing.org`）
+
+dev 原本用 `sso.dev.coseeing.org`，但它沒有 Cloudflare edge 憑證（A.5），所以改成 `sso-dev.coseeing.org`。已經照 C.1–C.5 部署過的 dev 只需要：
+
+1. Cloudflare：建立 `sso-dev` 的 A 記錄（Proxied，A.5），刪除 `sso.dev` 的記錄。
+2. Google Cloud Console：在 SSO 使用的 OAuth client 的 **Authorized redirect URIs** 加上 `https://sso-dev.coseeing.org/kratos/self-service/methods/oidc/callback/google`，刪除 `https://sso.dev.coseeing.org/...` 那一筆（A.3）。
+3. 重跑 `Run Ansible`：`deploy_type=sso`、`deploy_site=dev`，`sso_dev_reset_id` **留空**。playbook 依 `domain.json` 重寫 `/data/sso-dev/.env` 的 `SSO_PUBLIC_HOST`／`SSO_PUBLIC_ORIGIN`，Traefik 的 Host rule、Hydra 的 issuer 與登入／consent 網址、Kratos 的 base URL、cookie domain、allowed return URLs 與 CORS、Oathkeeper 的 JWKS／trusted issuer 都由這兩個值產生，compose 會重建受影響的 container。
+4. 依 E 節以 `https://sso-dev.coseeing.org` 驗證；a11yvillage dev 的 SSO 設定改成 `https://sso-dev.coseeing.org`（C.5 步驟 3）。
+
+不需要：重新匯入 dump、清空 database、改 `dev/sso` 的任何 secret、改 a11yvillage client。原因：
+
+- dump 來自 prod，資料裡沒有 dev 的網域。dev 執行期間寫進 database 的、帶舊網域的東西只有短期資料（self-service flow、login／consent request、寄信紀錄、session），會過期，不影響新網域。
+- issuer 改成 `https://sso-dev.coseeing.org` 後，Hydra 的 discovery 與新簽的 token 都用新 issuer；先前以舊 issuer 簽的 token 不再被驗證 `iss` 的服務接受，重新登入即可。JWK 與加密 secret 不變。
+- Kratos 的 cookie 綁在舊 hostname，瀏覽器不會送到新 hostname；使用者在新網域重新登入，Kratos 會發新的 cookie。
+- a11yvillage client 的 `redirect_uris`、`post_logout_redirect_uris`、`allowed_cors_origins` 指向 a11yvillage 的網站，不是 SSO 的網域，所以不用改。
 
 ## D. prod 切換
 
@@ -416,18 +436,17 @@ dump 帶來的是 prod 的 Hydra clients，redirect URI 指向 prod 的網站。
    - 以 SSH（`scp`／`rsync`）傳到 `coseeing-instance` 的 `/root/sso-dump`（mode `0700`），核對 `sha256sum`，並另外加密保存一份。
    - 依 C.3 步驟 2–4 建立 `rds-admin.cnf`、確認 dump 格式與內容。prod 的 database 名稱和 dump 相同，**不需要改名**：`--databases` 的檔案直接 `mysql --defaults-extra-file=/rds.cnf < sso-prod-YYYYMMDD.sql`（`CREATE DATABASE IF NOT EXISTS` 不會改變已建立的 database）；每個 database 各一個檔時用 `… kratos < kratos.sql`、`… hydra < hydra.sql`。匯入後用 C.3 步驟 6 的查詢確認 `hydra`、`kratos` 有 table，刪除 `rds-admin.cnf`。
 5. **在新主機啟動**：再次執行 `Run Ansible`（`deploy_site=prod`）。暫停點通過後會跑 migration、啟動服務、建立 `sso-admin` client（舊資料裡若已有 `sso-admin` client 則不動它；此時 `SSO_ADMIN_CLIENT_SECRET` 與它不符，跑一次 F 節的 `sso-admin-client` 輪換即可對齊），並在 Docker network 內做健康檢查。舊 prod 在另一台主機，這台沒有其他 container 路由 `sso.coseeing.org`，新 stack 直接掛上 router；log 若出現「deployed dark」，表示這台主機上有其他 container 也路由這個 Host（A.5 的安全網），先查清楚再處理，不要手動改 label。
-6. **DNS 切換前驗證**：DNS 仍指向舊主機，用 `--resolve` 直接打 `coseeing-instance` 的 public IP。Traefik 在 DNS 指過來之前拿不到正式憑證，會回自簽的預設憑證，所以這一步要加 `-k`：
+6. **DNS 切換前驗證**：DNS 仍指向舊主機。security group 的 443 只開給 Cloudflare（A.5），從自己電腦直接打 `coseeing-instance` 的 IP 會被擋，所以 SSH 進主機，在主機上用 `--resolve` 打本機的 Traefik。Traefik 回的是自簽的預設憑證（A.5），所以要加 `-k`：
 
    ```bash
-   IP=<coseeing-instance public IP>
-   curl -k --resolve sso.coseeing.org:443:$IP https://sso.coseeing.org/kratos/health/ready
-   curl -k --resolve sso.coseeing.org:443:$IP https://sso.coseeing.org/.well-known/openid-configuration
-   curl -k --resolve sso.coseeing.org:443:$IP -o /dev/null -w '%{http_code}\n' https://sso.coseeing.org/hydra/admin/clients   # 401
+   curl -k --resolve sso.coseeing.org:443:127.0.0.1 https://sso.coseeing.org/kratos/health/ready
+   curl -k --resolve sso.coseeing.org:443:127.0.0.1 https://sso.coseeing.org/.well-known/openid-configuration
+   curl -k --resolve sso.coseeing.org:443:127.0.0.1 -o /dev/null -w '%{http_code}\n' https://sso.coseeing.org/hydra/admin/clients   # 401
    ```
 
-   要在瀏覽器測登入（既有使用者、2FA、Google 登入、a11yvillage），在自己電腦的 hosts 檔加上 `<IP> sso.coseeing.org`，接受憑證警告後測試，測完移除。不通過就不要切 DNS：舊站恢復寫入即可，什麼都不用回退。
-7. **切換 DNS**：在 Cloudflare 把 `sso.coseeing.org` 的 A 記錄改成 `coseeing-instance` 的 IP（Elastic IP）。切換後 Traefik 以 TLS-ALPN 取得正式憑證；若是 proxied 而簽發失敗，依 H 節暫時改成 DNS only，簽發後再恢復 proxy。舊站保持停止寫入，避免使用者被快取的 DNS 帶到舊站寫入資料。
-8. 依 E 節在 `https://sso.coseeing.org` 驗證（不加 `-k`，確認是正式憑證）。持續觀察 Kratos、Hydra、center 與 Traefik log。
+   要在瀏覽器測登入（既有使用者、2FA、Google 登入、a11yvillage），用 SSH 把本機的 443 轉到主機（`sudo ssh -L 443:127.0.0.1:443 <主機>`），在自己電腦的 hosts 檔加上 `127.0.0.1 sso.coseeing.org`，接受憑證警告後測試，測完移除。不通過就不要切 DNS：舊站恢復寫入即可，什麼都不用回退。
+7. **切換 DNS**：在 Cloudflare 把 `sso.coseeing.org` 的 A 記錄改成 `coseeing-instance` 的 IP（Elastic IP），並設成 **Proxied**（security group 只放行 Cloudflare，A.5）。不會有 Let's Encrypt 憑證，也不需要：使用者看到的是 Cloudflare 的 edge 憑證，zone 的 SSL/TLS 模式維持 Full。舊站保持停止寫入，避免使用者被快取的 DNS 帶到舊站寫入資料。
+8. 依 E 節在 `https://sso.coseeing.org` 驗證（不加 `-k`，確認 Cloudflare 的憑證有效）。持續觀察 Kratos、Hydra、center 與 Traefik log。
 9. 舊主機的 container（已停止）、加密 dump 與切換前備份保留數天。確認期結束、不再回退後，才請舊主機負責人 `docker compose down` 並下線舊主機，然後刪除 Google 舊 client secret（A.3）。
 10. 穩定後立即依 F.3 做第一次輪換（舊值已在 git 歷史外洩），並依 F.4 把新值同步到 `dev/sso`。
 
@@ -443,11 +462,11 @@ dump 帶來的是 prod 的 Hydra clients，redirect URI 指向 prod 的網站。
 
 以 dev 為例（prod 換成 `sso.coseeing.org`；DNS 切換前用 D.6 的 `--resolve`／hosts 檔與 `-k` 檢查，切換後再不加 `-k` 全部做一次）。playbook 已在 Docker network 內檢查 Hydra admin ready、Kratos ready 與 issuer；下列項目需要人做：
 
-- `curl https://sso.dev.coseeing.org/kratos/health/ready` 回 200。
-- `curl https://sso.dev.coseeing.org/.well-known/openid-configuration` 的 `issuer` 是 `https://sso.dev.coseeing.org`。
-- `https://sso.dev.coseeing.org/kratos/schemas/identity.schema.json` 回 schema。
-- `https://sso.dev.coseeing.org/center/welcome` 正常顯示。
-- 不帶 token 打 `https://sso.dev.coseeing.org/hydra/admin/clients` 回 401（不是 502、不是 200）；帶 `sso-admin` client 取得的 token（B 節）回 200。
+- `curl https://sso-dev.coseeing.org/kratos/health/ready` 回 200。
+- `curl https://sso-dev.coseeing.org/.well-known/openid-configuration` 的 `issuer` 是 `https://sso-dev.coseeing.org`。
+- `https://sso-dev.coseeing.org/kratos/schemas/identity.schema.json` 回 schema。
+- `https://sso-dev.coseeing.org/center/welcome` 正常顯示。
+- 不帶 token 打 `https://sso-dev.coseeing.org/hydra/admin/clients` 回 401（不是 502、不是 200）；帶 `sso-admin` client 取得的 token（B 節）回 200。
 - 註冊測試帳號：收到驗證信、完成驗證、登出再登入、密碼復原、設定 2FA。dump 模式的 dev 在 mailpit 讀信（C.4），並確認沒有任何信從 Gmail 寄出（Gmail 寄件備份中沒有 dev 的信）。
 - dev（dump 模式）：用一個 prod 既有帳號登入成功，表示加密 secret 與資料一致；Google 登入連到既有帳號。
 - Google 登入。
@@ -528,7 +547,9 @@ SSO#18 刪除 SSO repo 提交的 `.env`、移除 demo 服務，本機 compose �
 
 - **playbook 一開始就回報沒有 Traefik**：確認 `/data/entry/entry/traefik.yml` 與既有 `entry` network。不要建立空檔繞過檢查；先修復 Traefik stack。
 - **Traefik 502**：執行 `docker compose ps`、`docker compose logs center kratos hydra`，確認服務不是 migration failure；再用 `docker network inspect entry` 與 `docker network inspect sso-prod`（dev 用 `sso-dev`）確認 public services 同時加入正確網路。檢查 container 名稱是否為 prod 的 `sso-center-prod`／`sso-kratos-prod`／`sso-hydra-prod`／`sso-oathkeeper-prod`，或 dev 的 `sso-center-dev`／`sso-kratos-dev`／`sso-hydra-dev`／`sso-oathkeeper-dev`。`/hydra/admin`、`/kratos/admin` 回 401 是正常的（沒有帶 `sso.admin` token）；回 502 時看 `docker compose logs oathkeeper hydra-admin kratos-admin`。
-- **certresolver 在 Cloudflare proxy 後申請失敗**：Traefik 使用 TLS-ALPN challenge，DNS 必須已指向 `coseeing-instance`（prod 在 D.7 之前一定失敗，這是正常的）。暫時把該 hostname 切成 Cloudflare DNS only，等待憑證成功簽發後再恢復 proxy；同時檢查 443 可達與 `/data/entry/entry/traefik.yml` 中的 `sso--sso`（prod）／`sso-dev` resolver。
+- **Traefik log 有 `sso--sso`／`sso-dev` resolver 的 ACME 申請失敗**：預期的，不用處理（A.5）。proxied 時 TLS-ALPN challenge 到不了 Traefik，而 security group 不允許切成 DNS only。網站照常用 Cloudflare 的 edge 憑證服務；不要為了簽憑證把記錄改成 DNS only。
+- **瀏覽器在 TLS handshake 就失敗（例如 `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`），還沒看到 Cloudflare 的錯誤頁**：hostname 不在 Universal SSL 涵蓋範圍（兩層子網域，例如 `sso.dev.coseeing.org`）。SSO 只用 `sso.coseeing.org` 與 `sso-dev.coseeing.org`（A.5）。
+- **Cloudflare 526（Invalid SSL certificate）**：zone 的 SSL/TLS 模式被改成 Full (strict)，而 origin 只有 Traefik 的自簽憑證。改回 Full，或先完成 I 節的 origin 憑證。
 - **`hydra-migrate` 或 `kratos-migrate` 失敗**：`Run Ansible` 會在 `docker compose up` 失敗或逾時（最多 15 分鐘）時停下，並在 log 印出 `docker compose ps -a`、每個失敗服務的錯誤行與最後 100 行 log（secret 已遮蔽）。migrate container 不會自動重試（`restart: "no"`），失敗就結束，不會一直卡住。要在主機上自己看：執行 `docker compose ps -a`，再用 `docker compose logs --no-log-prefix hydra-migrate | grep -E -A3 '^-+ ERROR -+$|^Error '` 找真正的錯誤（Ory 把錯誤印在一段超過 100 行的 Go stack trace 上方，`--tail 100` 會看不到）。核對 DSN database 名稱、URL encoding、RDS 3306 security group、帳號只對應自己的 database，以及 RDS TLS/連線限制。修正後重跑 `Run Ansible`，不要手動略過 migration 啟動主服務。
 - **migration 出現 `Error 1832 (HY000): Cannot change column ... used in a foreign key constraint`**：MySQL 在非 strict 的 `sql_mode` 下不允許把 foreign key 欄位從 NULL 改成 NOT NULL。coseeing-main 使用 RDS 預設 parameter group `default.mysql8.4`，它的 `sql_mode` 只有 `NO_ENGINE_SUBSTITUTION`。playbook 寫入 `.env` 時會在 `HYDRA_DSN`／`KRATOS_DSN` 後面加上 `sql_mode=<MySQL 8.4 預設的 strict 模式>`，只套用到 SSO 的連線（Secrets Manager 裡存的 DSN 與密碼不變）。DSN 已經自帶 `sql_mode` 參數時，playbook 不會覆蓋。前一次失敗留下做到一半的 migration 時，重跑會從中斷處繼續。
 - **Hydra JWKS、OAuth client secret 或登入資料解不開**：優先比對切換前的 `HYDRA_SYSTEM_SECRET`、`KRATOS_CIPHER_SECRET` 與 `KRATOS_COOKIE_SECRET`。立即恢復正確舊值或 `_OLD` 清單並重新部署；不要以重新產生 secret、刪除 JWKS 或重建 client 當成修復。
@@ -548,3 +569,4 @@ SSO#18 刪除 SSO repo 提交的 `.env`、移除 demo 服務，本機 compose �
 ## I. 後續強化（不阻擋部署）
 
 1. 收斂 EC2 role `coseeing-ec2-common` 的權限（A.2）：目前有 ECR push／管理、RDS／S3／VPC full access 與 `SecretsManagerReadWrite`，SSO 只需要五個 repository 的 pull。
+2. 讓 Cloudflare 驗證 origin 憑證（zone 改 Full (strict)）：給 Traefik 一張有效的 origin 憑證，例如 Cloudflare Origin CA 憑證（file provider）或改用 DNS-01 challenge 的 ACME resolver（需要 Cloudflare API token）。完成前 zone 必須維持 Full（A.5）。
