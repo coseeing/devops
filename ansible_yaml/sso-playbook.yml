@@ -511,6 +511,10 @@
                 - hydra-admin
               environment:
                 NODE_ENV: production
+                # Next.js standalone binds to $HOSTNAME, which Docker sets to
+                # the container id (one network's IP only). Listen on all
+                # interfaces so Traefik can reach center on `entry`.
+                HOSTNAME: 0.0.0.0
                 PORT: "3000"
                 NEXT_PUBLIC_ORY_SDK_URL: http://sso-kratos{{ sso_suffix }}:4433
                 KRATOS_ADMIN_URL: http://sso-kratos-admin{{ sso_suffix }}:4434

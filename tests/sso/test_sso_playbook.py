@@ -216,6 +216,21 @@ def test_only_public_services_join_entry() -> None:
         assert services[admin]["labels"] == ["traefik.enable=false"]
 
 
+def test_center_listens_on_every_network_traefik_dials_entry() -> None:
+    # The Next.js standalone server binds to $HOSTNAME, which Docker sets to
+    # the container id; that resolves to one network's IP only, so Traefik
+    # dialing the `entry` IP got "connection refused" (502) in prod.
+    for postfix, suffix in (("-dev", "-dev"), ("", "-prod")):
+        center = yaml.safe_load(render_compose(postfix=postfix))["services"]["center"]
+        assert center["environment"]["HOSTNAME"] == "0.0.0.0", suffix
+        assert center["environment"]["PORT"] == "3000", suffix
+        assert "traefik.docker.network=entry" in center["labels"], suffix
+        assert (
+            f"traefik.http.services.sso-service{suffix}--center"
+            ".loadbalancer.server.port=3000" in center["labels"]
+        ), suffix
+
+
 def test_public_and_admin_apis_run_in_separate_containers() -> None:
     services = yaml.safe_load(render_compose())["services"]
     assert services["hydra"]["command"][-1] == "public"
