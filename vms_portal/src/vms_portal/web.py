@@ -325,6 +325,71 @@ def create_app(
             },
         )
 
+    @app.post("/bulk-power", response_class=HTMLResponse)
+    async def bulk_power(request: Request):
+        current = identity(request)
+        if current is None or current.role != "admin":
+            return HTMLResponse("Forbidden", status_code=403)
+        form = await request.form()
+        if not validate_csrf(current.csrf_token, str(form.get("csrf_token", ""))):
+            return HTMLResponse("Forbidden", status_code=403)
+        action = str(form.get("action", ""))
+        ids = form.getlist("instance_id")
+        if (
+            action not in {"start", "stop"}
+            or not ids
+            or len(ids) > 100
+            or len(ids) != len(set(ids))
+            or any(not isinstance(i, str) or not _INSTANCE_ID.fullmatch(i) for i in ids)
+        ):
+            return HTMLResponse("Invalid selection", status_code=422)
+        vms = [ec2_service.find_managed_by_instance_id(i) for i in ids]
+        if any(vm is None for vm in vms):
+            return HTMLResponse("Invalid selection", status_code=422)
+        if form.get("confirm") != "yes":
+            return render(
+                request,
+                "bulk_confirm.html",
+                {"identity": current, "action": action, "vms": vms},
+            )
+        request_id = str(uuid.uuid4())
+        source_ip = request.client.host if request.client else "unknown"
+        for vm in vms:
+            audit_logger.emit(
+                AuditEvent(
+                    f"vm.{action}.accepted",
+                    "accepted",
+                    request_id,
+                    current.username,
+                    current.role,
+                    source_ip,
+                    vm.instance_id,
+                )
+            )
+        try:
+            results = ec2_service.bulk_power(action, ids)
+        except Exception:
+            logging.getLogger(__name__).exception("Bulk power request failed")
+            results = dict.fromkeys(ids, "error")
+        for vm in vms:
+            result = results.get(vm.instance_id, "error")
+            audit_logger.emit(
+                AuditEvent(
+                    f"vm.{action}.bulk",
+                    result,
+                    request_id,
+                    current.username,
+                    current.role,
+                    source_ip,
+                    vm.instance_id,
+                )
+            )
+        return render(
+            request,
+            "bulk_result.html",
+            {"action": action, "vms": vms, "results": results},
+        )
+
     @app.post("/instances/{instance_id}/assignment")
     async def update_assignment(instance_id: str, request: Request):
         current = identity(request)

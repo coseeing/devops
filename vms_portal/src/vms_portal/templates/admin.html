@@ -2,13 +2,22 @@
 {% block content %}
 <form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{ identity.csrf_token }}"><button>登出</button></form>
 <h2>所有受管 VM</h2>
+<form id="bulk-power" method="post" action="/bulk-power">
+  <input type="hidden" name="csrf_token" value="{{ identity.csrf_token }}">
+  <button type="button" id="select-all">全選</button>
+  <button type="button" id="select-none">取消全選</button>
+  <button name="action" value="start">啟動所選 VM</button>
+  <button name="action" value="stop">停止所選 VM</button>
+  <span id="selection-status" role="status" aria-live="polite"></span>
+</form>
 <table>
-  <thead><tr><th>名稱</th><th>Instance ID</th><th>指派給</th><th>Private IPv4</th><th>目前 Public IPv4</th><th>狀態</th><th>最近 60 天 EC2 成本</th><th>操作</th></tr></thead>
+  <thead><tr><th>選取</th><th>名稱</th><th>Instance ID</th><th>指派給</th><th>Private IPv4</th><th>目前 Public IPv4</th><th>狀態</th><th>最近 60 天 EC2 成本</th><th>操作</th></tr></thead>
   <tbody>
   {% for vm in vms %}
     {% set cost = costs.get(vm.instance_id) %}
     {% set assignment = assignments.get(vm.instance_id) %}
     <tr>
+      <td><input type="checkbox" form="bulk-power" name="instance_id" value="{{ vm.instance_id }}" aria-label="選取 {{ vm.name }} {{ vm.instance_id }}"></td>
       <td>{{ vm.name }}</td>
       <td>{{ vm.instance_id }}</td>
       <td><form method="post" action="/instances/{{ vm.instance_id }}/assignment"><input type="hidden" name="csrf_token" value="{{ identity.csrf_token }}"><label class="visually-hidden" for="assignee-{{ vm.instance_id }}">{{ vm.name }} 指派給</label><input id="assignee-{{ vm.instance_id }}" name="assignee" maxlength="200" value="{{ assignment.assignee if assignment else '' }}"><button>儲存</button></form></td>

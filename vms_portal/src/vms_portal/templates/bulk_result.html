@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>操作結果</h2>
+<div role="status" aria-live="polite"><ul>{% for vm in vms %}<li>{{ vm.name }} ({{ vm.instance_id }}): {% if results.get(vm.instance_id) == 'requested' %}已送出請求{% elif results.get(vm.instance_id) == 'already' %}已處於目標狀態{% else %}操作失敗，請重新整理後再試{% endif %}</li>{% endfor %}</ul></div>
+<a href="/">返回 VM 清單</a>
+{% endblock %}
