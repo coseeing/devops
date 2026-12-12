@@ -169,7 +169,7 @@ sub: repo:<OWNER>/<REPO>:environment:a11y-village-production
 
 ### 4.3 Windows 的帳號密碼
 
-由管理員提供與該 VM 相符的 Windows 帳密；OpenVPN 不產生 Windows 密碼。本專案 Windows AMI build 文件記載 Secrets Manager 路徑為 `windows-a11y/<ami_name>/coseeing` 與 `windows-a11y/<ami_name>/user`，內容是 `username`、`password` JSON。授權管理員可在 Tokyo 區域的 Secrets Manager 查看，需核對 VM 所用 AMI 與後續是否改密碼，不能隨便選一組。詳見 [Windows AWS 設定文件](windows-a11y-aws-manual-setup.md)。
+由管理員提供與該 VM 相符的 Windows 帳密；OpenVPN 不產生 Windows 密碼。本專案 Windows AMI build 文件記載 Secrets Manager 路徑為 `windows-a11y/coseeing` 與 `windows-a11y/user`，內容是 `username`、`password` JSON。授權管理員可在 Tokyo 區域的 Secrets Manager 查看，需核對 VM 建立後是否改密碼。詳見 [Windows AWS 設定文件](windows-a11y-aws-manual-setup.md)。
 
 ## 5. S3 要手動建立嗎？
 

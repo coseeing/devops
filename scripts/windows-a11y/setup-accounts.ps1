@@ -4,25 +4,9 @@ param()
 $ErrorActionPreference = 'Stop'
 $logPrefix = '[setup-accounts]'
 
-function New-RandomPassword {
-    $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%'
-    $length = 24
-    $rng = [System.Security.Cryptography.RNGCryptoServiceProvider]::new()
-    try {
-        $result = New-Object System.Text.StringBuilder
-        $byte = [byte[]]::new(1)
-        while ($result.Length -lt $length) {
-            $rng.GetBytes($byte)
-            # Reject bytes that would introduce modulo bias for this charset over a 256-value byte range.
-            if ($byte[0] -lt (256 - (256 % $chars.Length))) {
-                [void]$result.Append($chars[$byte[0] % $chars.Length])
-            }
-        }
-        $result.ToString()
-    } finally {
-        $rng.Dispose()
-    }
-}
+# AWS Tools for PowerShell is included in the AWS Windows base image. Fetch on the
+# instance so credentials never cross SSM command parameters or command output.
+Import-Module AWSPowerShell -ErrorAction Stop
 
 function Set-LocalAccount {
     param(
@@ -30,8 +14,12 @@ function Set-LocalAccount {
         [switch]$IsAdmin
     )
 
-    $password = New-RandomPassword
-    $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
+    $secret = Get-SECSecretValue -SecretId "windows-a11y/$Name" -Region 'ap-northeast-1' -ErrorAction Stop
+    $credentials = $secret.SecretString | ConvertFrom-Json -ErrorAction Stop
+    if ($credentials.username -cne $Name -or [string]::IsNullOrEmpty($credentials.password)) {
+        throw "Secret for $Name must contain the matching username and a nonempty password."
+    }
+    $securePassword = ConvertTo-SecureString $credentials.password -AsPlainText -Force
 
     $existing = Get-LocalUser -Name $Name -ErrorAction SilentlyContinue
     if ($existing) {
@@ -52,7 +40,6 @@ function Set-LocalAccount {
         }
     }
 
-    Write-Output "ACCOUNT_PASSWORD_$($Name.ToUpper())=$password"
 }
 
 Set-LocalAccount -Name 'coseeing' -IsAdmin

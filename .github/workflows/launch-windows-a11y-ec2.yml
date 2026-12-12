@@ -160,6 +160,33 @@ jobs:
             exit 1
           fi
 
+      - name: Apply current fixed account credentials
+        env:
+          STACK_ID: ${{ steps.stack.outputs.stack_id }}
+          INSTANCE_COUNT: ${{ inputs.instance_count }}
+        run: |
+          for INDEX in $(seq 1 "${INSTANCE_COUNT}"); do
+            printf -v SUFFIX '%03d' "${INDEX}"
+            INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name "${STACK_ID}" \
+              --query "Stacks[0].Outputs[?OutputKey=='InstanceId${SUFFIX}'].OutputValue" --output text)
+            if [[ ! "${INSTANCE_ID}" =~ ^i-[0-9a-f]+$ ]]; then
+              echo "::error::Missing instance ID for slot ${SUFFIX}."
+              exit 1
+            fi
+            aws ec2 wait instance-status-ok --instance-ids "${INSTANCE_ID}"
+            ONLINE=false
+            for attempt in $(seq 1 30); do
+              STATE=$(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=${INSTANCE_ID}" --query 'InstanceInformationList[0].PingStatus' --output text)
+              if [ "${STATE}" = Online ]; then ONLINE=true; break; fi
+              sleep 15
+            done
+            if [ "${ONLINE}" != true ]; then
+              echo "::error::SSM did not come online for slot ${SUFFIX}."
+              exit 1
+            fi
+            bash scripts/windows-a11y/ssm-run.sh "${INSTANCE_ID}" scripts/windows-a11y/setup-accounts.ps1 300
+          done
+
       - name: Publish batch connection details
         env:
           AMI_ID: ${{ steps.ami.outputs.image_id }}
