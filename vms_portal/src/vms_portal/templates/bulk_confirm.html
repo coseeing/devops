@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>確認{{ '啟動' if action == 'start' else '停止' }}所選 VM</h2>
+<ul>{% for vm in vms %}<li>{{ vm.name }} ({{ vm.instance_id }}) — {{ vm.state }}</li>{% endfor %}</ul>
+<form method="post" action="/bulk-power">
+<input type="hidden" name="csrf_token" value="{{ identity.csrf_token }}">
+<input type="hidden" name="action" value="{{ action }}">
+<input type="hidden" name="confirm" value="yes">
+{% for vm in vms %}<input type="hidden" name="instance_id" value="{{ vm.instance_id }}">{% endfor %}
+<button>確認{{ '啟動' if action == 'start' else '停止' }}</button>
+<a href="/">取消</a>
+</form>
+{% endblock %}

@@ -103,6 +103,31 @@ class Ec2Service:
         state = response["StoppingInstances"][0]["CurrentState"]["Name"]
         return replace(vm, state=state)
 
+    def bulk_power(self, action: str, instance_ids: list[str]) -> dict[str, str]:
+        """Revalidate every selected instance before issuing a single EC2 request."""
+        vms = [self._revalidate(instance_id, None) for instance_id in instance_ids]
+        target = "running" if action == "start" else "stopped"
+        eligible = "stopped" if action == "start" else "running"
+        results = {
+            vm.instance_id: "already" if vm.state == target else "error" for vm in vms
+        }
+        pending = [vm.instance_id for vm in vms if vm.state == eligible]
+        if pending:
+            try:
+                response = getattr(self._client, f"{action}_instances")(
+                    InstanceIds=pending
+                )
+                key = "StartingInstances" if action == "start" else "StoppingInstances"
+                returned = {item["InstanceId"] for item in response.get(key, [])}
+                for instance_id in pending:
+                    results[instance_id] = (
+                        "requested" if instance_id in returned else "error"
+                    )
+            except ClientError:
+                # EC2 rejects the batch as a unit; do not retry individual mutations.
+                pass
+        return results
+
     def _managed_filters(self) -> list[dict[str, object]]:
         return [
             {"Name": f"tag:{self._tag_key}", "Values": [self._tag_value]},

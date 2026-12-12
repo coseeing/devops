@@ -180,3 +180,49 @@ def test_mutation_rejects_instance_that_lost_management_tag() -> None:
 
     with stubber, pytest.raises(VmNotManaged):
         Ec2Service(ec2).stop("i-1234567890abcdef0")
+
+
+def test_bulk_batches_eligible_and_reports_partial_response():
+    ec2 = client()
+    stubber = Stubber(ec2)
+    ids = ["i-1234567890abcdef0", "i-1234567890abcdef1", "i-1234567890abcdef2"]
+    for i, state in zip(ids, ["running", "running", "stopped"], strict=True):
+        stubber.add_response(
+            "describe_instances",
+            {"Reservations": [{"Instances": [instance(instance_id=i, state=state)]}]},
+            {"InstanceIds": [i]},
+        )
+    stubber.add_response(
+        "stop_instances",
+        {
+            "StoppingInstances": [
+                {
+                    "InstanceId": ids[0],
+                    "CurrentState": {"Code": 64, "Name": "stopping"},
+                    "PreviousState": {"Code": 16, "Name": "running"},
+                }
+            ]
+        },
+        {"InstanceIds": ids[:2]},
+    )
+    with stubber:
+        result = Ec2Service(ec2).bulk_power("stop", ids)
+    assert result == {ids[0]: "requested", ids[1]: "error", ids[2]: "already"}
+
+
+def test_bulk_revalidates_all_before_mutation():
+    ec2 = client()
+    stubber = Stubber(ec2)
+    ids = ["i-1234567890abcdef0", "i-1234567890abcdef1"]
+    for i, managed in zip(ids, [True, False], strict=True):
+        stubber.add_response(
+            "describe_instances",
+            {
+                "Reservations": [
+                    {"Instances": [instance(instance_id=i, managed=managed)]}
+                ]
+            },
+            {"InstanceIds": [i]},
+        )
+    with stubber, pytest.raises(VmNotManaged):
+        Ec2Service(ec2).bulk_power("stop", ids)

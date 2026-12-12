@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from ipaddress import IPv4Address
@@ -81,6 +80,9 @@ class FakeEc2:
 
     def start(self, instance_id, expected_public_ip=None):
         return self.vm
+
+    def bulk_power(self, action, ids):
+        return {instance_id: "requested" for instance_id in ids}
 
 
 class FakeCosts:
@@ -467,10 +469,64 @@ def test_only_admins_see_the_ca_expiry_date() -> None:
     ],
 )
 def test_admin_is_warned_when_the_ca_needs_rotation(expires_on, message) -> None:
-    client, _, _ = make_client(
-        nvda_remote_source=FakeNvdaRemote(nvda_info(expires_on))
-    )
+    client, _, _ = make_client(nvda_remote_source=FakeNvdaRemote(nvda_info(expires_on)))
     login(client, "admin", "admin-pass")
     page = client.get("/").text
     assert message in page
     assert 'role="alert"' in page
+
+
+def test_bulk_power_requires_admin_csrf_and_valid_managed_ids():
+    client, ec2, _ = make_client()
+    login(client, "user", "user-pass")
+    assert "bulk-power" not in client.get("/").text
+    csrf = client.cookies["vms_portal_session_csrf"]
+    assert (
+        client.post(
+            "/bulk-power",
+            data={
+                "csrf_token": csrf,
+                "action": "stop",
+                "instance_id": ec2.vm.instance_id,
+            },
+        ).status_code
+        == 403
+    )
+    client, ec2, _ = make_client()
+    login(client, "admin", "admin-pass")
+    csrf = client.cookies["vms_portal_session_csrf"]
+    assert (
+        client.post(
+            "/bulk-power",
+            data={
+                "csrf_token": "bad",
+                "action": "stop",
+                "instance_id": ec2.vm.instance_id,
+            },
+        ).status_code
+        == 403
+    )
+    for ids in (
+        ["bad"],
+        ["i-00000000000000000"],
+        [ec2.vm.instance_id, ec2.vm.instance_id],
+    ):
+        response = client.post(
+            "/bulk-power",
+            data={"csrf_token": csrf, "action": "stop", "instance_id": ids},
+        )
+        assert response.status_code == 422
+
+
+def test_bulk_confirmation_and_result_are_audited():
+    client, ec2, events = make_client()
+    login(client, "admin", "admin-pass")
+    csrf = client.cookies["vms_portal_session_csrf"]
+    data = {"csrf_token": csrf, "action": "stop", "instance_id": ec2.vm.instance_id}
+    confirmation = client.post("/bulk-power", data=data)
+    assert "確認停止所選 VM" in confirmation.text
+    assert ec2.vm.name in confirmation.text
+    response = client.post("/bulk-power", data={**data, "confirm": "yes"})
+    assert "已送出請求" in response.text
+    assert '"event":"vm.stop.accepted"' in events[-2]
+    assert '"result":"requested"' in events[-1]
