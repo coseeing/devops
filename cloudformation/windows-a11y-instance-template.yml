@@ -5,6 +5,11 @@ Parameters:
   AmiId:
     Type: AWS::EC2::Image::Id
     Description: Latest available self-owned windows-a11y-* AMI selected by the workflow
+  VmPortalManaged:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Whether the portal manages and schedules shutdown for these instances
   InstanceCount:
     Type: String
     Default: "1"
@@ -240,7 +245,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-001"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -268,7 +273,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-002"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -296,7 +301,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-003"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -324,7 +329,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-004"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -352,7 +357,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-005"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -380,7 +385,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-006"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -408,7 +413,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-007"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -436,7 +441,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-008"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -464,7 +469,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-009"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -492,7 +497,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-010"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -520,7 +525,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-011"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -548,7 +553,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-012"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -576,7 +581,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-013"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -604,7 +609,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-014"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -632,7 +637,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-015"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -660,7 +665,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-016"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -688,7 +693,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-017"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -716,7 +721,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-018"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -744,7 +749,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-019"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex
@@ -772,7 +777,7 @@ Resources:
         - Key: Name
           Value: !Sub "${AWS::StackName}-020"
         - Key: VmPortalManaged
-          Value: "true"
+          Value: !Ref VmPortalManaged
         - Key: VmPortalStack
           Value: !Ref "AWS::StackName"
         - Key: VmPortalInstanceIndex

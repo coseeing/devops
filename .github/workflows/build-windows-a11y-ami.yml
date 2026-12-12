@@ -53,6 +53,7 @@ jobs:
               SubnetId=${{ vars.SUBNET_ID }} \
               SecurityGroupId=${{ vars.SECURITY_GROUP_ID }} \
               InstanceProfileName=${{ vars.INSTANCE_PROFILE_NAME }} \
+              VmPortalManaged=false \
               KeyName=${{ vars.KEY_NAME }} \
               InstanceName="windows-a11y-build-${{ github.event.inputs.ami_name }}" \
             --no-fail-on-empty-changeset
@@ -177,6 +178,7 @@ jobs:
               SubnetId=${{ vars.SUBNET_ID }} \
               SecurityGroupId=${{ vars.SECURITY_GROUP_ID }} \
               InstanceProfileName=${{ vars.INSTANCE_PROFILE_NAME }} \
+              VmPortalManaged=false \
               KeyName=${{ vars.KEY_NAME }} \
               InstanceName="windows-a11y-verify-${{ github.event.inputs.ami_name }}" \
             --no-fail-on-empty-changeset
