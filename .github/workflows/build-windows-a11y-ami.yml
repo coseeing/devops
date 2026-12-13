@@ -53,10 +53,15 @@ jobs:
               SubnetId=${{ vars.SUBNET_ID }} \
               SecurityGroupId=${{ vars.SECURITY_GROUP_ID }} \
               InstanceProfileName=${{ vars.INSTANCE_PROFILE_NAME }} \
+              VmPortalManaged=false \
               KeyName=${{ vars.KEY_NAME }} \
               InstanceName="windows-a11y-build-${{ github.event.inputs.ami_name }}" \
             --no-fail-on-empty-changeset
-          INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
+          INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" --query "Stacks[0].Outputs[?OutputKey=='InstanceId001'].OutputValue" --output text)
+          if [[ ! "${INSTANCE_ID}" =~ ^i-[0-9a-f]+$ ]]; then
+            echo "::error::CloudFormation did not return a valid InstanceId001."
+            exit 1
+          fi
           echo "instance_id=${INSTANCE_ID}" >> "$GITHUB_OUTPUT"
 
       - name: Wait for instance and SSM registration
@@ -104,22 +109,7 @@ jobs:
 
       - name: Set up coseeing and user accounts
         run: |
-          OUTPUT=$(bash scripts/windows-a11y/ssm-run.sh "${{ steps.launch.outputs.instance_id }}" scripts/windows-a11y/setup-accounts.ps1 300 | tr -d '\r')
-          COSEEING_PASSWORD=$(echo "${OUTPUT}" | grep -oP 'ACCOUNT_PASSWORD_COSEEING=\K.*')
-          USER_PASSWORD=$(echo "${OUTPUT}" | grep -oP 'ACCOUNT_PASSWORD_USER=\K.*')
-          echo "::add-mask::${COSEEING_PASSWORD}"
-          echo "::add-mask::${USER_PASSWORD}"
-
-          for ACCOUNT in coseeing user; do
-            if [ "$ACCOUNT" == "coseeing" ]; then PASSWORD="${COSEEING_PASSWORD}"; else PASSWORD="${USER_PASSWORD}"; fi
-            SECRET_NAME="windows-a11y/${{ github.event.inputs.ami_name }}/${ACCOUNT}"
-            SECRET_JSON=$(jq -n --arg u "$ACCOUNT" --arg p "$PASSWORD" '{username:$u,password:$p}')
-            if aws secretsmanager describe-secret --secret-id "${SECRET_NAME}" >/dev/null 2>&1; then
-              aws secretsmanager put-secret-value --secret-id "${SECRET_NAME}" --secret-string "${SECRET_JSON}" >/dev/null
-            else
-              aws secretsmanager create-secret --name "${SECRET_NAME}" --secret-string "${SECRET_JSON}" >/dev/null
-            fi
-          done
+          bash scripts/windows-a11y/ssm-run.sh "${{ steps.launch.outputs.instance_id }}" scripts/windows-a11y/setup-accounts.ps1 300
 
       - name: Verify environment before imaging
         run: |
@@ -149,10 +139,6 @@ jobs:
             Key=FirefoxVersion,Value="${{ steps.software.outputs.firefox_version }}" \
             Key=NvdaVersion,Value="${{ steps.software.outputs.nvda_version }}" \
             Key=PipelineVersion,Value="${{ github.sha }}"
-
-      - name: Clean up old AMIs beyond retention
-        run: |
-          bash scripts/windows-a11y/cleanup-old-amis.sh "windows-a11y-" "${{ env.RETENTION_COUNT }}"
 
       - name: Terminate build instance
         if: always()
@@ -192,11 +178,16 @@ jobs:
               SubnetId=${{ vars.SUBNET_ID }} \
               SecurityGroupId=${{ vars.SECURITY_GROUP_ID }} \
               InstanceProfileName=${{ vars.INSTANCE_PROFILE_NAME }} \
+              VmPortalManaged=false \
               KeyName=${{ vars.KEY_NAME }} \
               InstanceName="windows-a11y-verify-${{ github.event.inputs.ami_name }}" \
             --no-fail-on-empty-changeset
-          INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
-          PUBLIC_IP=$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" --query "Stacks[0].Outputs[?OutputKey=='PublicIp'].OutputValue" --output text)
+          INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" --query "Stacks[0].Outputs[?OutputKey=='InstanceId001'].OutputValue" --output text)
+          PUBLIC_IP=$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" --query "Stacks[0].Outputs[?OutputKey=='PublicIp001'].OutputValue" --output text)
+          if [[ ! "${INSTANCE_ID}" =~ ^i-[0-9a-f]+$ ]]; then
+            echo "::error::CloudFormation did not return a valid InstanceId001."
+            exit 1
+          fi
           echo "instance_id=${INSTANCE_ID}" >> "$GITHUB_OUTPUT"
           echo "public_ip=${PUBLIC_IP}" >> "$GITHUB_OUTPUT"
 

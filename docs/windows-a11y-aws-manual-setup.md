@@ -79,6 +79,25 @@ profile name you'll use. Record it — it becomes the `INSTANCE_PROFILE_NAME` Gi
 
 9. Name it `windows-a11y-ssm-cloudwatch-logs` and create the policy.
 
+10. Add another inline policy named `read-windows-a11y-fixed-secrets` to the instance role.
+    Replace `ACCOUNT_ID` with the AWS account ID. These secrets use the AWS managed
+    Secrets Manager key; a customer-managed key also requires appropriate KMS permissions.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "secretsmanager:GetSecretValue",
+    "Resource": [
+      "arn:aws:secretsmanager:ap-northeast-1:ACCOUNT_ID:secret:windows-a11y/coseeing-??????",
+      "arn:aws:secretsmanager:ap-northeast-1:ACCOUNT_ID:secret:windows-a11y/user-??????"
+    ]
+  }]
+}
+```
+
+
 ## 4. Extend the GitHub Actions deploy role's permissions
 
 The pipeline assumes the same role every other workflow in this repo already uses
@@ -155,17 +174,12 @@ The pipeline assumes the same role every other workflow in this repo already use
 
 3. **Next** → **Policy name**: `windows-a11y-pipeline-policy` → **Create policy**.
 
-## 5. Secrets Manager naming convention (reference only — nothing to create by hand)
+## 5. Fixed Windows account secrets
 
-The build workflow creates/updates these automatically every run; there is nothing to
-provision here. For reference, the naming convention is:
-
-- `windows-a11y/<ami_name>/coseeing`
-- `windows-a11y/<ami_name>/user`
-
-Each holds a JSON secret shaped `{"username": "...", "password": "..."}`. The IAM policy in
-step 4 already scopes secret creation to the `windows-a11y/*` path. After a build, view them
-in **Secrets Manager** console under that prefix.
+The builder reads `windows-a11y/coseeing` and `windows-a11y/user` in
+`ap-northeast-1` directly from the instance. Each secret contains JSON keys
+`username` and `password`; the username must match the secret name. Provision and
+maintain these secrets separately, and do not put passwords in workflow logs.
 
 ## 6. Create the GitHub Environment
 

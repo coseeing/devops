@@ -4,25 +4,25 @@ param()
 $ErrorActionPreference = 'Stop'
 $logPrefix = '[setup-accounts]'
 
-function New-RandomPassword {
-    $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%'
-    $length = 24
-    $rng = [System.Security.Cryptography.RNGCryptoServiceProvider]::new()
+# Fetch on the instance so credentials never cross SSM command parameters or output.
+# AWS Windows base images do not necessarily include an AWS client.
+$awsCli = Join-Path $env:ProgramFiles 'Amazon\AWSCLIV2\aws.exe'
+if (-not (Test-Path -LiteralPath $awsCli)) {
+    $installer = Join-Path $env:TEMP 'AWSCLIV2.msi'
     try {
-        $result = New-Object System.Text.StringBuilder
-        $byte = [byte[]]::new(1)
-        while ($result.Length -lt $length) {
-            $rng.GetBytes($byte)
-            # Reject bytes that would introduce modulo bias for this charset over a 256-value byte range.
-            if ($byte[0] -lt (256 - (256 % $chars.Length))) {
-                [void]$result.Append($chars[$byte[0] % $chars.Length])
-            }
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest -Uri 'https://awscli.amazonaws.com/AWSCLIV2.msi' -OutFile $installer -UseBasicParsing
+        $signature = Get-AuthenticodeSignature -FilePath $installer
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )O="?(Amazon Web Services, Inc\.|Amazon\.com Services LLC|Amazon\.com, Inc\.)"?(,|$)') {
+            throw 'AWS CLI installer signature verification failed.'
         }
-        $result.ToString()
+        $process = Start-Process msiexec.exe -ArgumentList @('/i', "`"$installer`"", '/qn', '/norestart') -Wait -PassThru
+        if ($process.ExitCode -notin @(0, 3010)) { throw 'AWS CLI installation failed.' }
     } finally {
-        $rng.Dispose()
+        Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
     }
 }
+if (-not (Test-Path -LiteralPath $awsCli)) { throw 'AWS CLI executable was not found after installation.' }
 
 function Set-LocalAccount {
     param(
@@ -30,8 +30,13 @@ function Set-LocalAccount {
         [switch]$IsAdmin
     )
 
-    $password = New-RandomPassword
-    $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
+    $secretJson = & $awsCli secretsmanager get-secret-value --secret-id "windows-a11y/$Name" --region ap-northeast-1 --query SecretString --output text
+    if ($LASTEXITCODE -ne 0) { throw "Failed to retrieve secret for $Name." }
+    $credentials = $secretJson | ConvertFrom-Json -ErrorAction Stop
+    if ($credentials.username -cne $Name -or [string]::IsNullOrEmpty($credentials.password)) {
+        throw "Secret for $Name must contain the matching username and a nonempty password."
+    }
+    $securePassword = ConvertTo-SecureString $credentials.password -AsPlainText -Force
 
     $existing = Get-LocalUser -Name $Name -ErrorAction SilentlyContinue
     if ($existing) {
@@ -52,7 +57,6 @@ function Set-LocalAccount {
         }
     }
 
-    Write-Output "ACCOUNT_PASSWORD_$($Name.ToUpper())=$password"
 }
 
 Set-LocalAccount -Name 'coseeing' -IsAdmin

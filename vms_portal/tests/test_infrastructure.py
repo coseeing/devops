@@ -53,6 +53,9 @@ def test_windows_template_defines_twenty_conditional_vm_slots_with_dynamic_ips()
 def test_windows_batch_resources_have_portal_tags() -> None:
     template = load_cfn(ROOT / "cloudformation/windows-a11y-instance-template.yml")
 
+    assert template["Parameters"]["VmPortalManaged"]["Default"] == "true"
+    assert template["Parameters"]["VmPortalManaged"]["AllowedValues"] == ["true", "false"]
+
     for index in range(1, 21):
         suffix = f"{index:03d}"
         instance_tags = {
@@ -63,12 +66,21 @@ def test_windows_batch_resources_have_portal_tags() -> None:
         }
         expected_common = {
             "Name": f"${{AWS::StackName}}-{suffix}",
-            "VmPortalManaged": "true",
+            "VmPortalManaged": "VmPortalManaged",
             "VmPortalStack": "AWS::StackName",
             "VmPortalInstanceIndex": suffix,
         }
         assert instance_tags == expected_common
 
+
+
+def test_ami_build_and_verify_exclude_portal_management() -> None:
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/build-windows-a11y-ami.yml").read_text()
+    )
+    for job in ("build", "verify"):
+        launch = next(step for step in workflow["jobs"][job]["steps"] if step.get("id") == "launch")
+        assert "VmPortalManaged=false" in launch["run"]
 
 def test_windows_launch_workflow_uses_batch_count_and_latest_managed_ami() -> None:
     workflow = yaml.safe_load(
